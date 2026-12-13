@@ -46,3 +46,12 @@ outputs/
 
 # Local datasets
 data/
+
+# Satellite cache and generated data
+cache/
+outputs/
+data/
+
+# Temporary files
+run
+runcomd
