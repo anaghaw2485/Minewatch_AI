@@ -1,0 +1,662 @@
+from pathlib import Path
+from uuid import uuid4
+from io import BytesIO
+from datetime import date
+from time import perf_counter
+import sqlite3
+import json
+import math
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from PIL import Image
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from ml.inference import load_model_if_available, predict_change
+from ml.satellite_api import fetch_satellite_image_with_scl
+from ml.change_detection import analyze_satellite_pair
+
+from database import (
+    initialize_database,
+    save_analysis,
+    get_analyses,
+    get_analysis_by_id,
+    get_dashboard_stats,
+    get_sites,
+    get_site_by_id,
+    add_site,
+    update_site,
+    delete_site,
+    get_alerts,
+    update_alert_status,
+    DB_PATH,
+)
+from reports.report_generator import generate_analysis_report
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "outputs" / "api_results"
+ENVIRONMENTAL_DIR = BASE_DIR / "outputs" / "change_detection"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+ENVIRONMENTAL_DIR.mkdir(parents=True, exist_ok=True)
+DEVICE_INFO = "CPU"
+
+
+def db_connect():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def initialize_environmental_storage():
+    """Create environmental history storage and safely add site coordinates."""
+    with db_connect() as conn:
+        site_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(mining_sites)").fetchall()
+        }
+        if "latitude" not in site_columns:
+            conn.execute("ALTER TABLE mining_sites ADD COLUMN latitude REAL")
+        if "longitude" not in site_columns:
+            conn.execute("ALTER TABLE mining_sites ADD COLUMN longitude REAL")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS environmental_analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                analysis_id TEXT UNIQUE NOT NULL,
+                site_id INTEGER,
+                before_start TEXT NOT NULL,
+                before_end TEXT NOT NULL,
+                after_start TEXT NOT NULL,
+                after_end TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(site_id) REFERENCES mining_sites(id) ON DELETE SET NULL
+            )
+        """)
+
+
+def save_site_coordinates(site_id, latitude, longitude):
+    with db_connect() as conn:
+        conn.execute(
+            "UPDATE mining_sites SET latitude = ?, longitude = ? WHERE id = ?",
+            (latitude, longitude, site_id),
+        )
+
+
+def save_environmental_record(site_id, dates, result):
+    """Save an analysis while remaining compatible with older DB schemas."""
+    analysis_id = uuid4().hex[:12]
+    values = {
+        "analysis_id": analysis_id,
+        "site_id": site_id,
+        "before_start": dates.before_start.isoformat(),
+        "before_end": dates.before_end.isoformat(),
+        "after_start": dates.after_start.isoformat(),
+        "after_end": dates.after_end.isoformat(),
+        "result_json": json.dumps(result),
+        # Legacy schema compatibility: older databases may still require
+        # these single-range columns to be populated (NOT NULL).
+        "start_date": dates.before_start.isoformat(),
+        "end_date": dates.after_end.isoformat(),
+    }
+    with db_connect() as conn:
+        columns = conn.execute("PRAGMA table_info(environmental_analyses)").fetchall()
+        column_names = {row["name"] for row in columns}
+        insert_values = {key: value for key, value in values.items() if key in column_names}
+
+        # Populate any legacy required date columns if present.
+        for row in columns:
+            name = row["name"]
+            if row["notnull"] and row["dflt_value"] is None and name not in insert_values:
+                if name in {"created_at", "timestamp"}:
+                    continue
+                if name in {"start_date", "before_start"}:
+                    insert_values[name] = dates.before_start.isoformat()
+                elif name in {"end_date", "after_end"}:
+                    insert_values[name] = dates.after_end.isoformat()
+
+        names = list(insert_values)
+        placeholders = ", ".join("?" for _ in names)
+        sql = (
+            f"INSERT INTO environmental_analyses ({', '.join(names)}) "
+            f"VALUES ({placeholders})"
+        )
+        cursor = conn.execute(sql, [insert_values[name] for name in names])
+        return cursor.lastrowid, analysis_id
+
+
+def get_environmental_records(site_id=None):
+    with db_connect() as conn:
+        if site_id is None:
+            rows = conn.execute("""
+                SELECT e.*, s.site_name
+                FROM environmental_analyses e
+                LEFT JOIN mining_sites s ON s.id = e.site_id
+                ORDER BY e.id DESC
+            """).fetchall()
+        else:
+            rows = conn.execute("""
+                SELECT e.*, s.site_name
+                FROM environmental_analyses e
+                LEFT JOIN mining_sites s ON s.id = e.site_id
+                WHERE e.site_id = ?
+                ORDER BY e.id DESC
+            """, (site_id,)).fetchall()
+
+    records = []
+    for row in rows:
+        item = dict(row)
+        result = json.loads(item.pop("result_json"))
+        item.update(result)
+        records.append(item)
+    return records
+
+
+def get_environmental_record(record_id):
+    with db_connect() as conn:
+        row = conn.execute("""
+            SELECT e.*, s.site_name
+            FROM environmental_analyses e
+            LEFT JOIN mining_sites s ON s.id = e.site_id
+            WHERE e.id = ? OR e.analysis_id = ?
+        """, (record_id, str(record_id))).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    result = json.loads(item.pop("result_json"))
+    item.update(result)
+    return item
+
+
+# ============================================================
+# REQUEST MODELS
+# ============================================================
+class SiteCreate(BaseModel):
+    site_code: str
+    site_name: str
+    location: str
+    description: str = ""
+    latitude: float
+    longitude: float
+
+
+class SiteUpdate(BaseModel):
+    site_name: str
+    location: str
+    description: str = ""
+    latitude: float
+    longitude: float
+
+
+class AlertStatusUpdate(BaseModel):
+    status: str
+
+
+class EnvironmentalAnalysisRequest(BaseModel):
+    site_id: int
+    before_start: date
+    before_end: date
+    after_start: date
+    after_end: date
+    max_cloud_coverage: int = Field(default=20, ge=0, le=100)
+
+
+# ============================================================
+# FASTAPI APPLICATION
+# ============================================================
+app = FastAPI(
+    title="MineWatch AI API",
+    description="AI-Powered Satellite-Based Mining Monitoring System",
+    version="4.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
+app.mount(
+    "/environmental-assets",
+    StaticFiles(directory=str(ENVIRONMENTAL_DIR)),
+    name="environmental-assets",
+)
+
+model = None
+
+
+@app.on_event("startup")
+def initialize_application():
+    global model
+    print("\n================================")
+    print("     MINEWATCH AI STARTING")
+    print("================================")
+    initialize_database()
+    initialize_environmental_storage()
+    print("Database initialized successfully!")
+    model = load_model_if_available()
+    if model is None:
+        print("WARNING: Siamese U-Net model could not be loaded.")
+    else:
+        print("Siamese U-Net loaded successfully!")
+        print("Device:", DEVICE_INFO)
+        print("Threshold:", model.decision_threshold)
+    print("MineWatch AI is ready!")
+
+
+@app.get("/")
+def home():
+    return {
+        "project": "MineWatch AI",
+        "message": "Backend is running successfully!",
+        "status": "success",
+        "version": "4.0.0",
+    }
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy", "model_loaded": model is not None, "device": DEVICE_INFO}
+
+
+@app.get("/dashboard/stats")
+def dashboard_stats():
+    return get_dashboard_stats()
+
+
+# ============================================================
+# MINING SITE MANAGEMENT (coordinates included)
+# ============================================================
+@app.get("/sites")
+def mining_sites():
+    return get_sites()
+
+
+@app.get("/sites/{site_id}")
+def get_single_site(site_id: int):
+    site = get_site_by_id(site_id)
+    if site is None:
+        raise HTTPException(status_code=404, detail="Mining site not found.")
+    return site
+
+
+@app.post("/sites", status_code=201)
+def create_mining_site(data: SiteCreate):
+    if not data.site_name.strip() or not data.site_code.strip():
+        raise HTTPException(status_code=400, detail="Site code and site name are required.")
+    if not (-90 <= data.latitude <= 90 and -180 <= data.longitude <= 180):
+        raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
+    try:
+        site_id = add_site(data.site_code, data.site_name, data.location, data.description)
+        save_site_coordinates(site_id, data.latitude, data.longitude)
+        return {"status": "success", "message": "Mining site created successfully.", "site_id": site_id}
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Site code already exists.")
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.put("/sites/{site_id}")
+def edit_mining_site(site_id: int, data: SiteUpdate):
+    if not get_site_by_id(site_id):
+        raise HTTPException(status_code=404, detail="Mining site not found.")
+    if not data.site_name.strip():
+        raise HTTPException(status_code=400, detail="Site name cannot be empty.")
+    if not (-90 <= data.latitude <= 90 and -180 <= data.longitude <= 180):
+        raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
+    updated = update_site(site_id, data.site_name, data.location, data.description)
+    save_site_coordinates(site_id, data.latitude, data.longitude)
+    return {"status": "success", "message": "Mining site updated successfully.", "updated": updated}
+
+
+@app.delete("/sites/{site_id}")
+def remove_mining_site(site_id: int):
+    if not get_site_by_id(site_id):
+        raise HTTPException(status_code=404, detail="Mining site not found.")
+    deleted = delete_site(site_id)
+    return {"status": "success", "message": "Mining site deleted successfully.", "deleted": deleted}
+
+
+# ============================================================
+# ENVIRONMENTAL SATELLITE ANALYSIS (Copernicus Sentinel-2)
+# ============================================================
+def create_aoi_bbox(latitude: float, longitude: float):
+    """Create an approximately 5 km x 5 km WGS84 bbox centered on a point."""
+    lat_delta = 2.5 / 111.32
+    cos_lat = max(abs(math.cos(math.radians(latitude))), 0.01)
+    lon_delta = 2.5 / (111.32 * cos_lat)
+    return [
+        longitude - lon_delta,
+        latitude - lat_delta,
+        longitude + lon_delta,
+        latitude + lat_delta,
+    ]
+
+
+def map_url(value):
+    if not value:
+        return None
+    name = Path(str(value)).name
+    return f"/environmental-assets/{name}"
+
+
+@app.post("/environmental/analyze")
+def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
+    site = get_site_by_id(data.site_id)
+    if not site:
+        raise HTTPException(status_code=404, detail="Mining site not found.")
+    if site.get("latitude") is None or site.get("longitude") is None:
+        raise HTTPException(status_code=400, detail="This site has no map coordinates. Edit the site and select its location first.")
+    if data.before_start > data.before_end or data.after_start > data.after_end:
+        raise HTTPException(status_code=400, detail="Invalid date range.")
+    if data.before_end >= data.after_start:
+        raise HTTPException(status_code=400, detail="After period must be later than before period.")
+
+    result_id = uuid4().hex[:12]
+    before_path = ENVIRONMENTAL_DIR / f"{result_id}_before.tif"
+    after_path = ENVIRONMENTAL_DIR / f"{result_id}_after.tif"
+    bbox = create_aoi_bbox(float(site["latitude"]), float(site["longitude"]))
+
+    try:
+        print(f"Fetching Sentinel-2 data for {site['site_name']} | AOI: {bbox}")
+        # Fetch both date windows concurrently. Each download uses the same
+        # selected cloud limit and the satellite API's disk cache.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            before_future = executor.submit(
+                fetch_satellite_image_with_scl,
+                bbox,
+                data.before_start.isoformat(),
+                data.before_end.isoformat(),
+                str(before_path),
+                max_cloud_coverage=data.max_cloud_coverage,
+            )
+            after_future = executor.submit(
+                fetch_satellite_image_with_scl,
+                bbox,
+                data.after_start.isoformat(),
+                data.after_end.isoformat(),
+                str(after_path),
+                max_cloud_coverage=data.max_cloud_coverage,
+            )
+            # Calling result() propagates download errors before analysis starts.
+            before_future.result()
+            after_future.result()
+
+        result = analyze_satellite_pair(
+            str(before_path),
+            str(after_path),
+            output_dir=ENVIRONMENTAL_DIR,
+            result_id=result_id,
+        )
+
+        result["analysis_id"] = result_id
+        result["site_name"] = site["site_name"]
+        result["site"] = site["site_name"]
+        result["comparison"] = (
+            f"{data.before_start.isoformat()} to {data.before_end.isoformat()} vs "
+            f"{data.after_start.isoformat()} to {data.after_end.isoformat()}"
+        )
+        result["before_start"] = data.before_start.isoformat()
+        result["before_end"] = data.before_end.isoformat()
+        result["after_start"] = data.after_start.isoformat()
+        result["after_end"] = data.after_end.isoformat()
+        result["ndvi_map"] = map_url(result.get("ndvi_map"))
+        result["ndwi_map"] = map_url(result.get("ndwi_map"))
+
+        if not result.get("warning"):
+            result["warning"] = (
+                "NDVI and NDWI are satellite-derived indicators. Review image coverage "
+                "and other evidence before concluding that environmental damage occurred."
+            )
+
+        db_row_id, saved_analysis_id = save_environmental_record(data.site_id, data, result)
+        result["record_id"] = db_row_id
+        result["analysis_id"] = saved_analysis_id
+
+        return {
+            "status": "success",
+            "message": "Environmental satellite analysis completed.",
+            "analysis": result,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("Environmental analysis error:", repr(error))
+        raise HTTPException(status_code=500, detail=f"Environmental analysis failed: {str(error)}")
+
+
+@app.get("/environmental/analyses")
+def environmental_analysis_history(site_id: int | None = None):
+    return get_environmental_records(site_id)
+
+
+@app.get("/environmental/analyses/{analysis_id}")
+def environmental_analysis_detail(analysis_id: str):
+    record = get_environmental_record(analysis_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Environmental analysis not found.")
+    return record
+
+
+@app.get("/environmental/comparison")
+def get_environmental_comparison(site_id: int | None = None):
+    records = get_environmental_records(site_id)
+    if records:
+        latest = records[0]
+        # Frontend's previous comparison view can also consume this structure.
+        return latest
+
+    summary_file = ENVIRONMENTAL_DIR / "summary.json"
+    if summary_file.exists():
+        try:
+            with open(summary_file, "r", encoding="utf-8") as file:
+                summary = json.load(file)
+            summary["ndvi_map"] = "/environmental-assets/ndvi_change.png"
+            summary["ndwi_map"] = "/environmental-assets/ndwi_change.png"
+            return summary
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=500, detail="Environmental summary JSON is invalid.")
+
+    raise HTTPException(status_code=404, detail="No environmental analysis found for this site.")
+
+
+# ============================================================
+# EXISTING SIAMESE U-NET ANALYSIS HISTORY
+# ============================================================
+@app.get("/analyses")
+def analysis_history():
+    return get_analyses()
+
+
+@app.get("/analyses/{analysis_id}")
+def single_analysis(analysis_id: int):
+    analysis = get_analysis_by_id(analysis_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="Analysis record not found.")
+    return analysis
+
+
+@app.delete("/analyses/{analysis_id}")
+def remove_analysis(analysis_id: int):
+    from database import delete_analysis
+    deleted = delete_analysis(analysis_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Analysis record not found.")
+    return {"status": "success", "message": "Analysis deleted successfully."}
+
+
+# ============================================================
+# ALERTS
+# ============================================================
+@app.get("/alerts")
+def environmental_alerts():
+    return get_alerts()
+
+
+@app.patch("/alerts/{alert_id}/status")
+def change_alert_status(alert_id: int, data: AlertStatusUpdate):
+    if data.status not in ["Open", "Resolved"]:
+        raise HTTPException(status_code=400, detail="Status must be Open or Resolved.")
+    updated = update_alert_status(alert_id, data.status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    return {"status": "success", "message": f"Alert marked as {data.status}.", "alert_id": alert_id}
+
+
+# ============================================================
+# EXISTING SIAMESE U-NET IMAGE UPLOAD ANALYSIS (PRESERVED)
+# ============================================================
+@app.post("/analyze")
+async def analyze_images(
+    before_image: UploadFile = File(...),
+    after_image: UploadFile = File(...),
+    site_id: int | None = Form(default=None),
+):
+    request_started = perf_counter()
+    timings = {}
+
+    try:
+        if model is None:
+            raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
+        if site_id is not None and get_site_by_id(site_id) is None:
+            raise HTTPException(status_code=400, detail="Invalid mining site ID.")
+
+        stage_started = perf_counter()
+        before_bytes = await before_image.read()
+        after_bytes = await after_image.read()
+        timings["upload_read_seconds"] = round(perf_counter() - stage_started, 3)
+
+        if not before_bytes or not after_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+
+        stage_started = perf_counter()
+        try:
+            with Image.open(BytesIO(before_bytes)) as before_source:
+                before = before_source.convert("RGB")
+                before.load()
+            with Image.open(BytesIO(after_bytes)) as after_source:
+                after = after_source.convert("RGB")
+                after.load()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid image file.")
+        timings["image_decode_seconds"] = round(perf_counter() - stage_started, 3)
+
+        if before.size != after.size:
+            raise HTTPException(status_code=400, detail="Before and After images must have identical dimensions.")
+
+        stage_started = perf_counter()
+        prediction_mask, model_name = predict_change(before, after, model=model)
+        timings["model_inference_seconds"] = round(perf_counter() - stage_started, 3)
+
+        stage_started = perf_counter()
+        # Build the binary change mask efficiently.
+        changed_pixels = prediction_mask.astype(bool, copy=False)
+        mask_array = np.where(changed_pixels, 255, 0).astype(np.uint8)
+        mask_image = Image.fromarray(mask_array)
+
+        # Create the red overlay using integer arithmetic instead of float arrays.
+        after_array = np.asarray(after, dtype=np.uint8)
+        overlay_array = after_array.copy()
+        changed_rgb = overlay_array[changed_pixels].astype(np.uint16)
+        changed_rgb[:, 0] = (changed_rgb[:, 0] * 55 + 11475) // 100
+        changed_rgb[:, 1] = (changed_rgb[:, 1] * 55) // 100
+        changed_rgb[:, 2] = (changed_rgb[:, 2] * 55) // 100
+        overlay_array[changed_pixels] = changed_rgb.astype(np.uint8)
+        overlay_image = Image.fromarray(overlay_array)
+
+        result_id = uuid4().hex[:12]
+        mask_filename = f"{result_id}_mask.png"
+        overlay_filename = f"{result_id}_overlay.png"
+        mask_path = OUTPUT_DIR / mask_filename
+        overlay_path = OUTPUT_DIR / overlay_filename
+        mask_image.save(mask_path, compress_level=1)
+        overlay_image.save(overlay_path, compress_level=1)
+
+        total_pixels = int(prediction_mask.size)
+        changed_count = int(np.count_nonzero(prediction_mask))
+        changed_percentage = round((changed_count / total_pixels) * 100, 2) if total_pixels else 0
+        timings["overlay_and_file_save_seconds"] = round(perf_counter() - stage_started, 3)
+
+        analysis_data = {
+            "result_id": result_id,
+            "site_id": site_id,
+            "before_filename": before_image.filename,
+            "after_filename": after_image.filename,
+            "mask_path": str(mask_path),
+            "overlay_path": str(overlay_path),
+            "model_name": model_name,
+            "threshold": model.decision_threshold,
+            "total_pixels": total_pixels,
+            "changed_pixels": changed_count,
+            "changed_area_percentage": changed_percentage,
+            "image_width": before.width,
+            "image_height": before.height,
+        }
+
+        stage_started = perf_counter()
+        analysis_id = save_analysis(analysis_data)
+        timings["database_save_seconds"] = round(perf_counter() - stage_started, 3)
+
+        timings["total_seconds"] = round(perf_counter() - request_started, 3)
+        print("\\nSATELLITE CHANGE-DETECTION TIMING")
+        for stage, seconds in timings.items():
+            print(f"{stage}: {seconds:.3f}s")
+
+        return {
+            "status": "success",
+            "message": "Change detection completed successfully.",
+            "analysis_id": analysis_id,
+            "result_id": result_id,
+            "model": model_name,
+            "device": DEVICE_INFO,
+            "threshold": model.decision_threshold,
+            "image_dimensions": {"width": before.width, "height": before.height},
+            "metrics": {
+                "total_pixels": total_pixels,
+                "changed_pixels": changed_count,
+                "changed_area_percentage": changed_percentage,
+            },
+            "timings": timings,
+            "results": {
+                "mask_url": f"/outputs/{mask_filename}",
+                "overlay_url": f"/outputs/{overlay_filename}",
+            },
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("Analysis error:", repr(error))
+        raise HTTPException(status_code=500, detail=f"Change detection failed: {str(error)}")
+
+
+# ============================================================
+# PDF REPORT GENERATION
+# ============================================================
+@app.get("/reports/analysis/{analysis_id}")
+def download_analysis_report(analysis_id: int):
+    analysis = get_analysis_by_id(analysis_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="Analysis record not found.")
+    try:
+        report_path = generate_analysis_report(analysis)
+        return FileResponse(
+            path=str(report_path),
+            media_type="application/pdf",
+            filename=f"MineWatch_Report_{analysis['result_id']}.pdf",
+        )
+    except Exception as error:
+        print("PDF generation error:", repr(error))
+        raise HTTPException(status_code=500, detail=f"Could not generate PDF report: {str(error)}")

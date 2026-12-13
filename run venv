@@ -1,0 +1,5 @@
+1. Activate old environment:
+.\.venv_old\Scripts\Activate.ps1
+
+2. Start dashboard:
+python -m streamlit run app.py

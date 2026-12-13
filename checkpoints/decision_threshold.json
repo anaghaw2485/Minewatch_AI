@@ -1,0 +1,7 @@
+{
+    "threshold": 0.8,
+    "validation_dice": 0.4872263974932567,
+    "validation_iou": 0.3220748938809466,
+    "validation_precision": 0.3648347290977222,
+    "validation_recall": 0.7331911675420437
+}
