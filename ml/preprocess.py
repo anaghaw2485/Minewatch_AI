@@ -9,7 +9,7 @@ from PIL import Image
 # CONFIGURATION
 # =====================================
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = BASE_DIR / "data" / "MineNetCD" / "MCD"
 OUTPUT_ROOT = BASE_DIR / "data" / "processed"
 

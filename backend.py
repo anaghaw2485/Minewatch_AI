@@ -6,6 +6,7 @@ from time import perf_counter
 import sqlite3
 import json
 import math
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -49,6 +50,16 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 ENVIRONMENTAL_DIR.mkdir(parents=True, exist_ok=True)
 DEVICE_INFO = "CPU"
 
+# Browser origins allowed to call this API (comma separated).
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "MINEWATCH_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
+MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
+
 
 def db_connect():
     conn = sqlite3.connect(DB_PATH)
@@ -83,13 +94,18 @@ def initialize_environmental_storage():
             )
         """)
 
-
-def save_site_coordinates(site_id, latitude, longitude):
-    with db_connect() as conn:
-        conn.execute(
-            "UPDATE mining_sites SET latitude = ?, longitude = ? WHERE id = ?",
-            (latitude, longitude, site_id),
-        )
+        # database.py may already have created this table with an older set of
+        # columns. Add the missing ones so full results are stored and readable.
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(environmental_analyses)").fetchall()
+        }
+        for name in (
+            "analysis_id", "before_start", "before_end",
+            "after_start", "after_end", "result_json",
+        ):
+            if name not in existing:
+                conn.execute(f"ALTER TABLE environmental_analyses ADD COLUMN {name} TEXT")
 
 
 def save_environmental_record(site_id, dates, result):
@@ -155,7 +171,8 @@ def get_environmental_records(site_id=None):
     records = []
     for row in rows:
         item = dict(row)
-        result = json.loads(item.pop("result_json"))
+        # Rows saved before result_json existed have no stored details.
+        result = json.loads(item.pop("result_json") or "{}")
         item.update(result)
         records.append(item)
     return records
@@ -172,7 +189,7 @@ def get_environmental_record(record_id):
     if not row:
         return None
     item = dict(row)
-    result = json.loads(item.pop("result_json"))
+    result = json.loads(item.pop("result_json") or "{}")
     item.update(result)
     return item
 
@@ -221,7 +238,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -299,8 +316,10 @@ def create_mining_site(data: SiteCreate):
     if not (-90 <= data.latitude <= 90 and -180 <= data.longitude <= 180):
         raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
     try:
-        site_id = add_site(data.site_code, data.site_name, data.location, data.description)
-        save_site_coordinates(site_id, data.latitude, data.longitude)
+        site_id = add_site(
+            data.site_code, data.site_name, data.location, data.description,
+            data.latitude, data.longitude,
+        )
         return {"status": "success", "message": "Mining site created successfully.", "site_id": site_id}
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Site code already exists.")
@@ -316,8 +335,10 @@ def edit_mining_site(site_id: int, data: SiteUpdate):
         raise HTTPException(status_code=400, detail="Site name cannot be empty.")
     if not (-90 <= data.latitude <= 90 and -180 <= data.longitude <= 180):
         raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
-    updated = update_site(site_id, data.site_name, data.location, data.description)
-    save_site_coordinates(site_id, data.latitude, data.longitude)
+    updated = update_site(
+        site_id, data.site_name, data.location, data.description,
+        data.latitude, data.longitude,
+    )
     return {"status": "success", "message": "Mining site updated successfully.", "updated": updated}
 
 
@@ -534,6 +555,12 @@ async def analyze_images(
         if site_id is not None and get_site_by_id(site_id) is None:
             raise HTTPException(status_code=400, detail="Invalid mining site ID.")
 
+        for upload in (before_image, after_image):
+            if upload.size and upload.size > MAX_UPLOAD_MB * 1024 * 1024:
+                raise HTTPException(
+                    status_code=413, detail=f"Each image must be below {MAX_UPLOAD_MB} MB."
+                )
+
         stage_started = perf_counter()
         before_bytes = await before_image.read()
         after_bytes = await after_image.read()
@@ -611,7 +638,7 @@ async def analyze_images(
         timings["database_save_seconds"] = round(perf_counter() - stage_started, 3)
 
         timings["total_seconds"] = round(perf_counter() - request_started, 3)
-        print("\\nSATELLITE CHANGE-DETECTION TIMING")
+        print("\nSATELLITE CHANGE-DETECTION TIMING")
         for stage, seconds in timings.items():
             print(f"{stage}: {seconds:.3f}s")
 

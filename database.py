@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from pathlib import Path
 
@@ -7,7 +8,8 @@ from pathlib import Path
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "minewatch.db"
+# Deployments can point this at a persistent disk.
+DB_PATH = Path(os.getenv("MINEWATCH_DB_PATH") or BASE_DIR / "minewatch.db")
 
 
 # ==========================================

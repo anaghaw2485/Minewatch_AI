@@ -4,7 +4,7 @@ import numpy as np
 from pathlib import Path
 from PIL import Image
 
-from inference import predict_change, load_model_if_available
+from ml.inference import predict_change, load_model_if_available
 
 
 # =====================================

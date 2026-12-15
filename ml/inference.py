@@ -5,7 +5,6 @@ import time
 from threading import Lock
 
 import numpy as np
-import torch
 from PIL import Image, ImageFilter
 
 try:
@@ -13,7 +12,14 @@ try:
 except ImportError:
     ort = None
 
-from .model import SiameseUNet
+# PyTorch is only the fallback engine. The server runs on ONNX Runtime alone,
+# so PyTorch (several hundred MB) need not be installed to deploy.
+try:
+    import torch
+    from .model import SiameseUNet
+except ImportError:
+    torch = None
+    SiameseUNet = None
 
 
 # =====================================
@@ -26,7 +32,7 @@ CHECKPOINT_PATH = BASE_DIR / "checkpoints" / "best_model.pth"
 ONNX_PATH = BASE_DIR / "checkpoints" / "minewatch_siamese.onnx"
 THRESHOLD_PATH = BASE_DIR / "checkpoints" / "decision_threshold.json"
 
-DEVICE = torch.device("cpu")
+DEVICE = "cpu"
 
 PATCH_SIZE = 256
 
@@ -42,7 +48,8 @@ BATCH_SIZE = max(
     1, int(os.getenv("MINEWATCH_INFERENCE_BATCH_SIZE", "4"))
 )
 
-torch.set_num_threads(CPU_THREADS)
+if torch is not None:
+    torch.set_num_threads(CPU_THREADS)
 
 _MODEL = None
 _MODEL_LOAD_ATTEMPTED = False
@@ -137,6 +144,12 @@ def load_model_if_available(force_reload=False):
         # =================================
         # PYTORCH FALLBACK
         # =================================
+
+        if torch is None:
+
+            print("PyTorch is not installed; no fallback model available.")
+            _MODEL = None
+            return None
 
         if not CHECKPOINT_PATH.exists():
 

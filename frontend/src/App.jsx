@@ -19,7 +19,8 @@ import {
   Tooltip, ResponsiveContainer, BarChart, Bar
 } from "recharts";
 
-const API = "http://127.0.0.1:8000";
+// Set VITE_API_URL when building for deployment.
+const API = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },

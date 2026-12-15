@@ -1,91 +1,94 @@
-# MineWatch AI — 2-day MVP
+# MineWatch AI
 
-A small web dashboard for before/after satellite-image change detection at mining sites.
-Includes a Siamese U-Net architecture, an upload-based Streamlit dashboard, synthetic demo imagery,
-and a simple image-difference baseline so the dashboard works before model training.
+Satellite monitoring for mining sites. Register a site on a map, compare two
+time periods, and review changes in land, vegetation and water.
 
-## 1. Run the dashboard (Windows / VS Code)
+## What it does
 
-Open PowerShell in this folder:
+| Page | What you get |
+| --- | --- |
+| Mining Sites, Interactive Map | Register sites by clicking on a map and see their status |
+| Satellite Analysis | Upload a before and an after image; a Siamese U-Net marks changed pixels |
+| Environmental Monitoring | Fetches real Sentinel-2 images for a site and compares vegetation (NDVI) and water (NDWI) |
+| Environmental Alerts | Opens an alert when 15% or more of an uploaded image is marked as changed |
+| Analytics, Reports | Trends across analyses and downloadable PDF reports |
+
+**Built with:** React + Vite + Tailwind, FastAPI, SQLite, ONNX Runtime,
+Copernicus Sentinel-2.
+
+## Run it on your computer
+
+You need Python 3.12 and a current Node.js LTS version. Commands are for Windows
+PowerShell, starting in the project folder.
+
+**1. Backend**
 
 ```powershell
-py -m venv .venv
+py -3.12 -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 pip install -r requirements.txt
-streamlit run app.py
+copy .env.example .env
+uvicorn backend:app --reload
 ```
 
-The app opens in your browser. Upload two RGB images of the same area, with matching dimensions.
-Or use `data/demo/before.png` and `data/demo/after.png`.
+The API runs at http://127.0.0.1:8000, with interactive docs at `/docs`.
 
-## 2. What works immediately
-
-- Upload before/after image pairs.
-- Display both images and a red change overlay.
-- Estimate changed-pixel percentage.
-- Download the change mask.
-- Includes a real shared-encoder Siamese U-Net implementation.
-
-**Important:** without `checkpoints/siamese_unet.pth`, the dashboard uses a classical RGB-difference baseline.
-It is useful for a demonstrable MVP, but it is not deep-learning inference and does not classify
-deforestation, pit expansion or tailings runoff separately.
-
-## 3. Train the Siamese U-Net
-
-Prepare labelled, aligned image triplets:
-
-```text
-data/
-  train/
-    before/
-      tile_001.png
-    after/
-      tile_001.png
-    masks/
-      tile_001.png
-```
-
-All three files must have the same filename and cover the same ground footprint. The mask is binary:
-black (0) = unchanged, white (255) = changed. Use a consistent image size; the starter training script
-resizes to 256x256.
-
-Then run:
+**2. Frontend** (in a second terminal)
 
 ```powershell
-python train.py
+cd frontend
+npm ci
+npm run dev
 ```
 
-The trained weights are saved to `checkpoints/siamese_unet.pth`; restart Streamlit to load them.
+Open http://localhost:5173.
 
-## 4. Suggested two-day execution plan
+**3. Satellite access.** Environmental Monitoring needs a free
+[Copernicus Data Space](https://dataspace.copernicus.eu/) account. Create an OAuth
+client there and put its ID and secret in `.env`. Everything else works without it.
 
-**Day 1**
-1. Set up environment and run dashboard.
-2. Test with demo images and 2–3 real image pairs.
-3. Choose one mine site and acquire same-season, cloud-free imagery for two dates.
-4. Align/crop images to exactly the same geographic extent and resolution.
+## Tests
 
-**Day 2**
-1. Create a small manually labelled change-mask set (even 20–50 tiles is only a prototype).
-2. Train the Siamese U-Net and validate on held-out tiles.
-3. Add screenshots, limitations, and evaluation metrics to the presentation/report.
+```powershell
+pip install -r requirements-dev.txt
+pytest
+```
 
-## 5. Data and scientific caveats
+## Settings
 
-For a credible result, use georeferenced, comparable imagery (e.g. Sentinel-2 surface reflectance).
-Match acquisition season, cloud conditions, projection, pixel size and area of interest. A 10 m Sentinel-2
-pixel is not suitable for detecting every narrow runoff channel or small feature. Cloud/shadow, seasonal
-vegetation, illumination and registration errors can look like change.
+`.env.example` lists the backend settings and `frontend/.env.example` the
+frontend's. When deploying, set `VITE_API_URL` before building the frontend and
+`MINEWATCH_ALLOWED_ORIGINS` on the backend.
 
-The included baseline only flags pixel differences. A binary change mask does not tell you whether a
-change is deforestation, excavation or tailings runoff. That requires labelled examples and a separate
-classifier / expert review. Do not present demo outputs as verified environmental damage.
+## The AI model and its limits
 
-## 6. Next improvements
+The model was trained on one location (India_03, from the MineNetCD dataset) and
+tested on a different one (India_06). Results on the test location:
 
-- Add geospatial reprojection and co-registration (Rasterio / GDAL).
-- Use Sentinel-2 bands (B2/B3/B4/B8) and cloud masks.
-- Train with a public change-detection dataset plus carefully labelled mining-site samples.
-- Add class labels: vegetation loss, excavation expansion, water/tailings change.
-- Report precision, recall, F1 and IoU on a held-out test set.
+| Precision | Recall | Dice (F1) | IoU |
+| --- | --- | --- | --- |
+| 23% | 52% | 0.32 | 0.19 |
+
+About three in four pixels it marks as changed are false alarms. Treat its output
+as a prompt for human review, not as a measurement. NDVI and NDWI differences are
+also indicators: seasons, clouds and farming affect them, and they do not prove
+environmental damage.
+
+## Retraining
+
+Install `requirements-ml.txt` and put the MineNetCD images in
+`data/MineNetCD/MCD/<location>/` as `im1.jpg`, `im2.jpg` and `ref.png`. Then run,
+in order:
+
+```powershell
+python ml/preprocess.py
+python ml/train.py
+python ml/calibrate_threshold.py
+python ml/evaluate.py
+python ml/export_onnx.py
+```
+
+The server loads `checkpoints/minewatch_siamese.onnx`, which takes one image tile at
+a time. As written, the export script saves a four-tile version under another name.
+To put a new model into the app, set `BATCH_SIZE = 1` and that file name in
+`ml/export_onnx.py` before running it.
