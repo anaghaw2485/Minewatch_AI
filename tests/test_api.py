@@ -10,9 +10,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from rasterio.transform import from_origin
 
+import auth
 import backend
 import database
 
+PASSWORD = "correct horse battery"
 SITE = {
     "site_code": "JHARIA_01", "site_name": "Jharia", "location": "Jharkhand",
     "latitude": 23.75, "longitude": 86.42,
@@ -44,13 +46,30 @@ def db_path(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(backend, "ENVIRONMENTAL_DIR", tmp_path)
     monkeypatch.setattr(backend, "fetch_satellite_image_with_scl", fake_satellite)
+    monkeypatch.setenv("MINEWATCH_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("MINEWATCH_ADMIN_PASSWORD", PASSWORD)
+    monkeypatch.setattr(auth, "_failures", {})
     return path
 
 
+def log_in(client, username="admin", password=PASSWORD):
+    response = client.post("/auth/login", json={"username": username, "password": password})
+    if response.status_code == 200:
+        client.headers["Authorization"] = f"Bearer {response.json()['token']}"
+    return response
+
+
 @pytest.fixture
-def client(db_path):
+def visitor(db_path):
+    """Someone who has the link but no account."""
     with TestClient(backend.app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def client(visitor):
+    assert log_in(visitor).status_code == 200
+    return visitor
 
 
 def png(width=300, height=300):
@@ -108,6 +127,7 @@ def test_existing_database_is_upgraded_without_losing_rows(db_path):
             "VALUES (1, '2020-01-01', '2025-01-01', -0.2)"
         )
     with TestClient(backend.app) as client:
+        log_in(client)
         rows = client.get("/environmental/analyses").json()
     assert [row["mean_ndvi_change"] for row in rows] == [-0.2]
 
@@ -132,3 +152,70 @@ def test_bad_uploads_are_rejected(client, monkeypatch):
     assert upload(client, b"not an image", png()).status_code == 400
     monkeypatch.setattr(backend, "MAX_UPLOAD_MB", 0)
     assert upload(client, png(), png()).status_code == 413
+
+
+def test_every_route_needs_a_login(visitor):
+    for path, operations in backend.app.openapi()["paths"].items():
+        if path in backend.PUBLIC_PATHS:
+            continue
+        for method in operations:
+            url = path.replace("{site_id}", "1").replace("{analysis_id}", "1").replace("{alert_id}", "1")
+            assert visitor.request(method, url).status_code == 401, f"{method} {path}"
+    for url in ("/outputs/x.png", "/environmental-assets/x.png"):
+        assert visitor.get(url).status_code == 401
+    visitor.headers["Authorization"] = "Bearer made-up"
+    assert visitor.delete("/sites/1").status_code == 401
+    assert len(database.get_sites()) == 3
+
+
+def test_browser_can_read_the_login_error(visitor):
+    origin = {"Origin": backend.ALLOWED_ORIGINS[0]}
+    response = visitor.get("/sites", headers=origin)
+    assert response.headers["access-control-allow-origin"] == origin["Origin"]
+    preflight = visitor.options("/sites/1", headers={
+        **origin, "Access-Control-Request-Method": "DELETE",
+        "Access-Control-Request-Headers": "authorization",
+    })
+    assert preflight.status_code == 200
+
+
+def test_viewer_can_look_but_not_change(visitor):
+    auth.add_user("guest", PASSWORD, auth.VIEWER)
+    assert log_in(visitor, "guest").json()["user"] == {"username": "guest", "role": "viewer"}
+    assert visitor.get("/sites").status_code == 200
+    assert visitor.delete("/sites/1").status_code == 403
+    assert visitor.post("/sites", json=SITE).status_code == 403
+    assert upload(visitor, png(), png()).status_code == 403
+    assert visitor.post("/auth/logout").status_code == 200
+
+
+def test_login_ends_on_logout_expiry_and_password_change(visitor, monkeypatch):
+    log_in(visitor)
+    assert visitor.get("/auth/me").json()["username"] == "admin"
+    visitor.post("/auth/logout")
+    assert visitor.get("/auth/me").status_code == 401
+
+    log_in(visitor)
+    auth.set_password("admin", "another long password")
+    assert visitor.get("/auth/me").status_code == 401
+    assert log_in(visitor).status_code == 401
+
+    monkeypatch.setattr(auth, "SESSION_SECONDS", -1)
+    assert log_in(visitor, password="another long password").status_code == 200
+    assert visitor.get("/auth/me").status_code == 401
+
+
+def test_password_guessing_is_stopped(visitor):
+    for _ in range(auth.MAX_FAILURES):
+        assert log_in(visitor, password="wrong").status_code == 401
+    assert log_in(visitor).status_code == 429
+
+
+def test_secrets_are_stored_hashed(client, db_path):
+    token = client.headers["Authorization"].removeprefix("Bearer ")
+    with sqlite3.connect(db_path) as conn:
+        stored = str(conn.execute("SELECT * FROM users").fetchall()
+                     + conn.execute("SELECT * FROM sessions").fetchall())
+    assert PASSWORD not in stored and token not in stored
+    with pytest.raises(ValueError):
+        auth.add_user("weak", "short", auth.ADMIN)

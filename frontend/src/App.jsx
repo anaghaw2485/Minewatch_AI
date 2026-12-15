@@ -19,8 +19,9 @@ import {
   Tooltip, ResponsiveContainer, BarChart, Bar
 } from "recharts";
 
-// Set VITE_API_URL when building for deployment.
-const API = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+import { getToken, logout, request, requestFile, setLoggedOutHandler } from "./api";
+import ApiImage from "./ApiImage";
+import Login from "./Login";
 
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
@@ -33,13 +34,6 @@ const navigation = [
   { name: "Analytics", icon: Activity },
   { name: "Reports", icon: FileText }
 ];
-
-async function request(url, options = {}) {
-  const response = await fetch(`${API}${url}`, options);
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || "Request failed");
-  return data;
-}
 
 const dateFormat = (date) =>
   date ? new Date(date.replace(" ", "T") + "Z").toLocaleString() : "N/A";
@@ -128,7 +122,7 @@ function ChangeChart({ analyses }) {
 
 /* ================= OVERVIEW ================= */
 
-function Overview({ stats, analyses, loading, refresh, goAnalysis }) {
+function Overview({ stats, analyses, loading, refresh, goAnalysis, canEdit }) {
   return (
     <div className="page-content w-full p-8 fade-in space-y-8">
 
@@ -148,9 +142,9 @@ function Overview({ stats, analyses, loading, refresh, goAnalysis }) {
             land-use changes and environmental insights.
           </p>
 
-          <Button onClick={goAnalysis} className="mt-6">
+          {canEdit && <Button onClick={goAnalysis} className="mt-6">
             <Satellite size={18} /> Start New Analysis
-          </Button>
+          </Button>}
         </div>
         <div className="hero-image-label">
           SATELLITE POWERED SITE INTELLIGENCE
@@ -312,7 +306,7 @@ function SiteLocationMap({ position, setPosition }) {
 
 /* ================= MINING SITES ================= */
 
-function MiningSites({ sites, refresh }) {
+function MiningSites({ sites, refresh, canEdit }) {
   const empty = { site_code: "", site_name: "", location: "", description: "" };
   const [form, setForm] = useState(empty);
   const [position, setPosition] = useState(null);
@@ -407,7 +401,7 @@ function MiningSites({ sites, refresh }) {
           <h2 className="text-2xl font-bold">Mining Site Management</h2>
           <p className="text-sm text-slate-400 mt-2">Manage registered mining locations and their map coordinates.</p>
         </div>
-        <Button onClick={openCreate}><Plus size={18} /> Add Mining Site</Button>
+        {canEdit && <Button onClick={openCreate}><Plus size={18} /> Add Mining Site</Button>}
       </div>
 
       {error && <p className="text-red-400 mb-5">{error}</p>}
@@ -474,10 +468,10 @@ function MiningSites({ sites, refresh }) {
                 <p>Latitude: {site.latitude}</p><p>Longitude: {site.longitude}</p>
               </> : <p className="text-amber-400">Location coordinates not selected</p>}
             </div>
-            <div className="flex gap-3 mt-6 pt-5 border-t border-slate-700">
+            {canEdit && <div className="flex gap-3 mt-6 pt-5 border-t border-slate-700">
               <button onClick={() => openEdit(site)} className="flex-1 text-emerald-400 border border-emerald-500/30 rounded-lg py-2"><Pencil size={15} className="inline mr-2" /> Edit</button>
               <button onClick={() => remove(site)} className="flex-1 text-red-400 border border-red-500/30 rounded-lg py-2"><Trash2 size={15} className="inline mr-2" /> Delete</button>
-            </div>
+            </div>}
           </Card>
         ))}
       </div>
@@ -537,15 +531,7 @@ function SatelliteAnalysis({ sites, refresh }) {
       form.append("after_image", after.file);
       form.append("site_id", siteId);
 
-      const response = await fetch(`${API}/analyze`, {
-        method: "POST",
-        body: form
-      });
-
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "Analysis failed");
-
-      setResult(data);
+      setResult(await request("/analyze", { method: "POST", body: form }));
       await refresh();
     } catch (err) {
       setError(err.message);
@@ -677,8 +663,8 @@ function SatelliteAnalysis({ sites, refresh }) {
             ].map(([title, url]) => (
               <Card key={title} className="p-5">
                 <h3 className="font-semibold mb-4">{title}</h3>
-                <img
-                  src={`${API}${url}`}
+                <ApiImage
+                  url={url}
                   alt={title}
                   className="w-full h-72 object-contain bg-[#08151c] rounded-xl"
                 />
@@ -701,7 +687,7 @@ function SatelliteAnalysis({ sites, refresh }) {
 
 /* ================= ENVIRONMENTAL MONITORING ================= */
 
-function EnvironmentalMonitoring({ sites }) {
+function EnvironmentalMonitoring({ sites, canEdit }) {
   const today = new Date().toISOString().slice(0, 10);
   const [siteId, setSiteId] = useState("");
   const [form, setForm] = useState({
@@ -837,11 +823,12 @@ function EnvironmentalMonitoring({ sites }) {
         {error && <div className="mt-5 p-4 rounded-lg bg-red-500/10 border border-red-500/30"><p className="text-sm text-red-400">{error}</p></div>}
 
         <div className="mt-7">
-          <Button onClick={runAnalysis} disabled={loading || !siteId}>
+          <Button onClick={runAnalysis} disabled={loading || !siteId || !canEdit}>
             {loading ? <Loader2 className="animate-spin" /> : <Play />}
             {loading ? "Fetching & Processing Satellite Data..." : "Run Environmental Analysis"}
           </Button>
         </div>
+        {!canEdit && <p className="text-xs text-slate-400 mt-4">Your account can view past results but not run new analyses.</p>}
         {loading && <p className="text-xs text-slate-400 mt-4">Copernicus is fetching satellite imagery. Processing may take some time.</p>}
       </Card>
 
@@ -873,7 +860,7 @@ function EnvironmentalMonitoring({ sites }) {
               {[["NDVI Change Map", data.ndvi_map], ["NDWI Change Map", data.ndwi_map]].map(([title, url]) => (
                 <Card key={title} className="p-5">
                   <h3 className="font-semibold mb-4">{title}</h3>
-                  <img src={url?.startsWith("http") ? url : `${API}${url}`} alt={title} className="w-full h-80 object-contain bg-white rounded-xl" />
+                  <ApiImage url={url} alt={title} className="w-full h-80 object-contain bg-white rounded-xl" />
                 </Card>
               ))}
             </div>
@@ -1080,7 +1067,7 @@ function MiningMap({ sites, analyses, alerts }) {
 
 /* ================= ALERTS ================= */
 
-function Alerts({ alerts, refresh }) {
+function Alerts({ alerts, refresh, canEdit }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState("");
 
@@ -1159,7 +1146,7 @@ function Alerts({ alerts, refresh }) {
                   </div>
                 </div>
 
-                <button
+                {canEdit && <button
                   onClick={() => changeStatus(alert)}
                   disabled={busy === alert.id}
                   className="text-sm text-emerald-400 border border-emerald-500/30 rounded-lg px-4 py-3 h-fit"
@@ -1167,7 +1154,7 @@ function Alerts({ alerts, refresh }) {
                   {busy === alert.id
                     ? "Updating..."
                     : open ? "Resolve Alert" : "Reopen Alert"}
-                </button>
+                </button>}
               </div>
             </Card>
           );
@@ -1312,18 +1299,26 @@ function Analytics({ analyses, sites }) {
 
 /* ================= REPORTS ================= */
 
-function Reports({ analyses, sites }) {
+function Reports({ analyses }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
 
-  const download = (id) => {
-    const link = document.createElement("a");
-    link.href = `${API}/reports/analysis/${id}`;
-    link.setAttribute("download", `MineWatch_Report_${id}.pdf`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const download = async id => {
+    setBusy(id);
+    setError("");
+    try {
+      const url = URL.createObjectURL(await requestFile(`/reports/analysis/${id}`));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `MineWatch_Report_${id}.pdf`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(null);
+    }
   };
 
   const filtered = analyses.filter(a =>
@@ -1414,7 +1409,51 @@ function Reports({ analyses, sites }) {
 
 /* ================= MAIN APPLICATION ================= */
 
+// Shows the login page until the server confirms who is logged in.
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [checking, setChecking] = useState(() => Boolean(getToken()));
+  const [offline, setOffline] = useState(false);
+
+  useEffect(() => {
+    setLoggedOutHandler(() => setUser(null));
+    if (!checking) return;
+
+    let timer;
+    let active = true;
+    const check = async () => {
+      try {
+        const current = await request("/auth/me");
+        if (active) setUser(current);
+      } catch (err) {
+        // Keep the saved login while the server is unreachable or restarting.
+        if (active && err.status !== 401) {
+          setOffline(true);
+          timer = setTimeout(check, 5000);
+          return;
+        }
+      }
+      if (active) setChecking(false);
+    };
+    check();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [checking]);
+
+  if (checking) {
+    return (
+      <p className="min-h-screen flex items-center justify-center p-5 text-center text-slate-400">
+        {offline ? "Cannot reach the server. Trying again..." : "Loading..."}
+      </p>
+    );
+  }
+  return user ? <Dashboard user={user} /> : <Login onLogin={setUser} />;
+}
+
+function Dashboard({ user }) {
+  const canEdit = user.role === "admin";
   const [active, setActive] = useState("Overview");
   const [stats, setStats] = useState({});
   const [sites, setSites] = useState([]);
@@ -1466,7 +1505,7 @@ export default function App() {
             stats={stats}
             analyses={analyses}
             loading={loading}
-            refresh={refresh}
+            refresh={refresh} canEdit={canEdit}
             goAnalysis={() => navigate("Satellite Analysis")}
           />
         );
@@ -1475,32 +1514,32 @@ export default function App() {
         return <SatelliteAnalysis sites={sites} refresh={refresh} />;
 
       case "Mining Sites":
-        return <MiningSites sites={sites} refresh={refresh} />;
+        return <MiningSites sites={sites} refresh={refresh} canEdit={canEdit} />;
 
       case "Interactive Map":
         return <MiningMap sites={sites} analyses={analyses} alerts={alerts} />;
 
       case "Environmental Alerts":
-        return <Alerts alerts={alerts} refresh={refresh} />;
+        return <Alerts alerts={alerts} refresh={refresh} canEdit={canEdit} />;
 
       case "Change Detection":
         return <History analyses={analyses} />;
 
       case "Environmental Monitoring":
-        return <EnvironmentalMonitoring sites={sites} />;
+        return <EnvironmentalMonitoring sites={sites} canEdit={canEdit} />;
 
       case "Analytics":
         return <Analytics analyses={analyses} sites={sites} />;
 
       case "Reports":
-        return <Reports analyses={analyses} sites={sites} />;
+        return <Reports analyses={analyses} />;
 
       default:
         return <Overview
           stats={stats}
           analyses={analyses}
           loading={loading}
-          refresh={refresh}
+          refresh={refresh} canEdit={canEdit}
           goAnalysis={() => navigate("Satellite Analysis")}
         />;
     }
@@ -1552,7 +1591,7 @@ export default function App() {
         </div>
 
         <nav className="px-4 flex-1 overflow-y-auto">
-          {navigation.map(item => {
+          {navigation.filter(item => canEdit || item.name !== "Satellite Analysis").map(item => {
             const Icon = item.icon;
             const selected = active === item.name;
 
@@ -1665,14 +1704,17 @@ export default function App() {
               )}
             </div>
 
-            <div className="hidden sm:flex items-center gap-3 border-l border-slate-700 pl-5">
-              <div className="w-9 h-9 rounded-full bg-emerald-500/15 flex items-center justify-center">
+            <div className="flex items-center gap-3 sm:border-l border-slate-700 sm:pl-5">
+              <div className="hidden sm:flex w-9 h-9 rounded-full bg-emerald-500/15 items-center justify-center">
                 <Activity className="text-emerald-400" size={19} />
               </div>
-              <div>
-                <p className="text-sm font-medium">Administrator</p>
-                <p className="text-[10px] text-slate-500">Mining Monitor</p>
+              <div className="hidden sm:block">
+                <p className="text-sm font-medium">{user.username}</p>
+                <p className="text-[10px] text-slate-500">{canEdit ? "Administrator" : "View only"}</p>
               </div>
+              <button onClick={logout} title="Log out" aria-label="Log out" className="glass-panel p-3">
+                <LogOut size={19} className="text-slate-300" />
+              </button>
             </div>
           </div>
         </header>

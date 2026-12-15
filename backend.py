@@ -12,16 +12,19 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi import Depends, FastAPI, UploadFile, File, HTTPException, Form, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
 
 from ml.inference import load_model_if_available, predict_change
 from ml.satellite_api import fetch_satellite_image_with_scl
 from ml.change_detection import analyze_satellite_pair
 
+import auth
 from database import (
     initialize_database,
     save_analysis,
@@ -197,6 +200,11 @@ def get_environmental_record(record_id):
 # ============================================================
 # REQUEST MODELS
 # ============================================================
+class LoginRequest(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=auth.MAX_PASSWORD_LENGTH)
+
+
 class SiteCreate(BaseModel):
     site_code: str
     site_name: str
@@ -234,8 +242,39 @@ app = FastAPI(
     title="MineWatch AI API",
     description="AI-Powered Satellite-Based Mining Monitoring System",
     version="4.0.0",
+    # Adds the "Authorize" button to /docs. Access is enforced by require_login.
+    dependencies=[Depends(HTTPBearer(auto_error=False))],
 )
 
+# Everything else, including the image folders, needs a login.
+PUBLIC_PATHS = {"/", "/health", "/auth/login", "/docs", "/openapi.json"}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    if request.url.path in PUBLIC_PATHS:
+        return await call_next(request)
+
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    user = None
+    if scheme.lower() == "bearer" and token:
+        user = await run_in_threadpool(auth.user_for_token, token)
+    if user is None:
+        return JSONResponse({"detail": "Please log in."}, status_code=401)
+
+    read_only = request.method in ("GET", "HEAD") or request.url.path == "/auth/logout"
+    if user["role"] != auth.ADMIN and not read_only:
+        return JSONResponse(
+            {"detail": "Your account can view data but not change it."}, status_code=403
+        )
+
+    request.state.user = user
+    request.state.token = token
+    return await call_next(request)
+
+
+# Added after require_login so that it runs first: browsers then get CORS headers
+# on 401 responses, and preflight requests need no login.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -262,6 +301,8 @@ def initialize_application():
     print("================================")
     initialize_database()
     initialize_environmental_storage()
+    auth.initialize_auth()
+    auth.create_first_admin()
     print("Database initialized successfully!")
     model = load_model_if_available()
     if model is None:
@@ -286,6 +327,35 @@ def home():
 @app.get("/health")
 def health():
     return {"status": "healthy", "model_loaded": model is not None, "device": DEVICE_INFO}
+
+
+# ============================================================
+# LOGIN
+# ============================================================
+@app.post("/auth/login")
+def log_in(data: LoginRequest, request: Request):
+    address = request.client.host if request.client else ""
+    try:
+        result = auth.login(data.username, data.password, address)
+    except auth.TooManyAttempts:
+        raise HTTPException(
+            status_code=429, detail="Too many failed logins. Try again in 15 minutes."
+        )
+    if result is None:
+        raise HTTPException(status_code=401, detail="Wrong username or password.")
+    token, user = result
+    return {"token": token, "user": user}
+
+
+@app.get("/auth/me")
+def current_user(request: Request):
+    return request.state.user
+
+
+@app.post("/auth/logout")
+def log_out(request: Request):
+    auth.logout(request.state.token)
+    return {"status": "success"}
 
 
 @app.get("/dashboard/stats")

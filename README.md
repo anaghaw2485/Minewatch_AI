@@ -28,9 +28,11 @@ py -3.12 -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy .env.example .env
+python manage_users.py add YOUR_NAME
 uvicorn backend:app --reload
 ```
 
+`manage_users.py` asks for a password and creates your login (see [Accounts](#accounts)).
 The API runs at http://127.0.0.1:8000, with interactive docs at `/docs`.
 
 **2. Frontend** (in a second terminal)
@@ -46,6 +48,25 @@ Open http://localhost:5173.
 **3. Satellite access.** Environmental Monitoring needs a free
 [Copernicus Data Space](https://dataspace.copernicus.eu/) account. Create an OAuth
 client there and put its ID and secret in `.env`. Everything else works without it.
+
+## Accounts
+
+Everything needs a login, and there is no public sign-up. An admin can change data. A
+viewer can look and download reports, but not change anything.
+
+```powershell
+python manage_users.py add NAME            # admin
+python manage_users.py add NAME --viewer   # can only look
+python manage_users.py password NAME       # new password, logs the account out everywhere
+python manage_users.py remove NAME
+python manage_users.py list
+```
+
+A login lasts 7 days. After 10 wrong passwords in a row, that name has to wait 15 minutes.
+
+On a host where you cannot run commands, set `MINEWATCH_ADMIN_USERNAME` and
+`MINEWATCH_ADMIN_PASSWORD`. They create the first admin when there are no accounts yet,
+and are ignored after that. Always serve a deployed site over HTTPS.
 
 ## Tests
 
