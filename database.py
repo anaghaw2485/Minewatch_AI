@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
 
@@ -9,8 +10,20 @@ from pathlib import Path
 
 from storage import DATA_DIR
 
-# MINEWATCH_DB_PATH overrides the usual place, inside MINEWATCH_DATA_DIR.
-DB_PATH = Path(os.getenv("MINEWATCH_DB_PATH") or DATA_DIR / "minewatch.db")
+# Hosted database (Turso). When TURSO_DATABASE_URL is set, the data lives in
+# Turso and DB_PATH holds a local copy that is kept in step with it.
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
+
+# MINEWATCH_DB_PATH overrides the usual place, inside MINEWATCH_DATA_DIR. The
+# Turso copy has its own file, so it never mixes with a local database.
+DB_PATH = Path(
+    os.getenv("MINEWATCH_DB_PATH")
+    or DATA_DIR / ("turso-replica.db" if TURSO_DATABASE_URL else "minewatch.db")
+)
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
+# "libsql" uses Turso's library even without a URL: the tests use it to check
+# that the app works with it.
+ENGINE = "libsql" if TURSO_DATABASE_URL else os.getenv("MINEWATCH_DB_ENGINE", "sqlite")
 
 
 # ==========================================
@@ -18,10 +31,115 @@ DB_PATH = Path(os.getenv("MINEWATCH_DB_PATH") or DATA_DIR / "minewatch.db")
 # ==========================================
 
 def get_connection():
+    """Use as `with get_connection() as conn:`. Commits at the end of the block."""
+    if ENGINE == "libsql":
+        return _TursoSession()
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+class Row(tuple):
+    """Readable by position or by column name, like sqlite3.Row."""
+
+    def __new__(cls, values, names):
+        row = super().__new__(cls, values)
+        row._names = names
+        return row
+
+    def keys(self):
+        return list(self._names)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return super().__getitem__(self._names.index(key))
+        return super().__getitem__(key)
+
+
+class _Cursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.lastrowid = cursor.lastrowid
+        self.rowcount = cursor.rowcount
+
+    def _names(self):
+        return [column[0] for column in self._cursor.description or ()]
+
+    def fetchone(self):
+        values = self._cursor.fetchone()
+        return None if values is None else Row(values, self._names())
+
+    def fetchall(self):
+        names = self._names()
+        return [Row(values, names) for values in self._cursor.fetchall()]
+
+
+_turso_lock = threading.RLock()
+_turso_connection = None
+
+
+def _turso():
+    global _turso_connection
+    if _turso_connection is None:
+        import libsql
+
+        if TURSO_DATABASE_URL:
+            _turso_connection = libsql.connect(
+                str(DB_PATH), sync_url=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
+            )
+            _turso_connection.sync()  # bring the local copy up to date
+        else:
+            _turso_connection = libsql.connect(str(DB_PATH))
+        _turso_connection.execute("PRAGMA foreign_keys = ON")
+    return _turso_connection
+
+
+def close_connections():
+    """Forget the shared Turso connection, e.g. when DB_PATH changes."""
+    global _turso_connection
+    with _turso_lock:
+        if _turso_connection is not None:
+            _turso_connection.close()
+            _turso_connection = None
+
+
+class _TursoSession:
+    """One shared connection, used by one request at a time."""
+
+    def __enter__(self):
+        _turso_lock.acquire()
+        try:
+            self._conn = _turso()
+        except BaseException:
+            _turso_lock.release()
+            raise
+        return self
+
+    def execute(self, sql, parameters=()):
+        try:
+            return _Cursor(self._conn.execute(sql, parameters))
+        except ValueError as error:
+            # libsql reports constraint failures as ValueError.
+            if "constraint failed" in str(error):
+                raise sqlite3.IntegrityError(str(error)) from error
+            raise
+
+    def executemany(self, sql, rows):
+        for row in rows:
+            self.execute(sql, row)
+
+    def __exit__(self, kind, error, trace):
+        try:
+            if kind is None:
+                self._conn.commit()
+                if TURSO_DATABASE_URL:
+                    self._conn.sync()  # so the next read sees this write
+            else:
+                self._conn.rollback()
+        finally:
+            _turso_lock.release()
+        return False
 
 
 # ==========================================
@@ -161,6 +279,21 @@ def initialize_database():
                 FOREIGN KEY(site_id)
                 REFERENCES mining_sites(id)
                 ON DELETE CASCADE
+            )
+        """)
+
+        # ----------------------------------
+        # STORED FILES (result images)
+        # ----------------------------------
+        # Kept in the database so they survive on hosts whose disk is wiped
+        # at every restart.
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS stored_files (
+                name TEXT PRIMARY KEY,
+                content_type TEXT NOT NULL,
+                data BLOB NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -338,6 +471,12 @@ def delete_site(site_id):
 
     with get_connection() as conn:
 
+        # Done here rather than left to foreign keys, which a hosted
+        # database may not enforce. Matches the ON DELETE rules above.
+        conn.execute("UPDATE analyses SET site_id = NULL WHERE site_id = ?", (site_id,))
+        conn.execute("UPDATE environmental_alerts SET site_id = NULL WHERE site_id = ?", (site_id,))
+        conn.execute("DELETE FROM environmental_analyses WHERE site_id = ?", (site_id,))
+
         cursor = conn.execute("""
             DELETE FROM mining_sites
             WHERE id = ?
@@ -472,6 +611,8 @@ def get_analysis_by_id(analysis_id):
 def delete_analysis(analysis_id):
 
     with get_connection() as conn:
+
+        conn.execute("DELETE FROM environmental_alerts WHERE analysis_id = ?", (analysis_id,))
 
         cursor = conn.execute("""
             DELETE FROM analyses
@@ -690,3 +831,24 @@ def get_dashboard_stats():
         "open_alerts": open_alerts,
         "high_alerts": high_alerts
     }
+
+
+# ==========================================
+# STORED FILES
+# ==========================================
+
+def save_file(name, data, content_type):
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO stored_files (name, content_type, data) VALUES (?, ?, ?)",
+            (name, content_type, data),
+        )
+
+
+def get_file(name):
+    """Return (data, content_type), or None."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT data, content_type FROM stored_files WHERE name = ?", (name,)
+        ).fetchone()
+    return (bytes(row["data"]), row["content_type"]) if row else None

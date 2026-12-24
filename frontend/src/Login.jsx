@@ -17,7 +17,7 @@ export default function Login({ onLogin }) {
     try {
       onLogin(await login(username, password));
     } catch (err) {
-      setError(err.status ? err.message : "Cannot reach the server. Please try again.");
+      setError(err.status ? err.message : "Cannot reach the server. If it was asleep, it can take a minute to wake up. Please try again.");
       setBusy(false);
     }
   };

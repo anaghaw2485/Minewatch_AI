@@ -126,6 +126,10 @@ def set_password(username, password):
 
 def remove_user(username):
     with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username = ?)",
+            (username,),
+        )
         return conn.execute("DELETE FROM users WHERE username = ?", (username,)).rowcount > 0
 
 

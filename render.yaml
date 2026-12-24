@@ -1,26 +1,25 @@
-# Render Blueprint: the API with a persistent disk, and the website.
+# Render Blueprint, free plan: the API and the website.
 # Set up with Render's dashboard: New > Blueprint, then pick this repository.
+# Free services lose their disk at every restart, so the data lives in Turso.
 services:
   - type: web
     name: minewatch-api
     runtime: python
-    # A disk needs a paid instance; Starter is the smallest.
-    plan: starter
+    # Sleeps after 15 idle minutes; the next visit waits about a minute.
+    plan: free
     region: singapore
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn backend:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
-    # Holds the database, result images, reports and the satellite cache.
-    # Render snapshots it every 24 hours and keeps each snapshot for 7 days.
-    disk:
-      name: minewatch-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.10
-      - key: MINEWATCH_DATA_DIR
-        value: /var/data
+      # The Turso database that keeps accounts, sites, results and images.
+      # Asked for during setup.
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
       # The website's address. Change it if Render gives the site another one.
       - key: MINEWATCH_ALLOWED_ORIGINS
         value: https://minewatch-web.onrender.com
@@ -34,7 +33,7 @@ services:
         sync: false
       - key: CDSE_CLIENT_SECRET
         sync: false
-      # Starter has half a CPU.
+      # The free plan has a fraction of a CPU.
       - key: MINEWATCH_ORT_THREADS
         value: "1"
 

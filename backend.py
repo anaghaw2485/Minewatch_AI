@@ -1,10 +1,12 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 from io import BytesIO
 from datetime import date
 from time import perf_counter
 import sqlite3
 import json
+import re
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -15,8 +17,7 @@ from PIL import Image
 from fastapi import Depends, FastAPI, UploadFile, File, HTTPException, Form, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -39,7 +40,9 @@ from database import (
     delete_site,
     get_alerts,
     update_alert_status,
-    DB_PATH,
+    get_connection,
+    save_file,
+    get_file,
 )
 from reports.report_generator import generate_analysis_report
 
@@ -66,11 +69,37 @@ MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
 MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_IMAGE_MEGAPIXELS", "25"))
 
 
-def db_connect():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+db_connect = get_connection
+
+# Result images are kept in the database, at most this many pixels on the long
+# side, so they survive on hosts that wipe their disk at every restart.
+STORED_IMAGE_SIDE = int(os.getenv("MINEWATCH_STORED_IMAGE_SIDE", "2048"))
+FILE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def store_image(name, image, kind):
+    """Save a PIL image in the database. kind is "PNG" or "JPEG"."""
+    image = image.copy()
+    image.thumbnail((STORED_IMAGE_SIDE, STORED_IMAGE_SIDE))
+    buffer = BytesIO()
+    if kind == "JPEG":
+        image.convert("RGB").save(buffer, "JPEG", quality=85)
+    else:
+        image.save(buffer, "PNG", optimize=True)
+    save_file(name, buffer.getvalue(), f"image/{kind.lower()}")
+
+
+def stored_file_response(name, folder):
+    stored = get_file(name) if FILE_NAME.match(name) else None
+    if stored is None:
+        # Results saved before images moved into the database are on disk.
+        old = folder / name
+        if FILE_NAME.match(name) and old.is_file():
+            return FileResponse(old)
+        raise HTTPException(status_code=404, detail="File not found.")
+    data, content_type = stored
+    return Response(data, media_type=content_type,
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 def initialize_environmental_storage():
@@ -285,12 +314,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
-app.mount(
-    "/environmental-assets",
-    StaticFiles(directory=str(ENVIRONMENTAL_DIR)),
-    name="environmental-assets",
-)
 
 model = None
 
@@ -358,6 +381,16 @@ def current_user(request: Request):
 def log_out(request: Request):
     auth.logout(request.state.token)
     return {"status": "success"}
+
+
+@app.get("/outputs/{name}")
+def analysis_image(name: str):
+    return stored_file_response(name, OUTPUT_DIR)
+
+
+@app.get("/environmental-assets/{name}")
+def environmental_image(name: str):
+    return stored_file_response(name, ENVIRONMENTAL_DIR)
 
 
 @app.get("/dashboard/stats")
@@ -505,8 +538,13 @@ def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
         result["before_end"] = data.before_end.isoformat()
         result["after_start"] = data.after_start.isoformat()
         result["after_end"] = data.after_end.isoformat()
-        result["ndvi_map"] = map_url(result.get("ndvi_map"))
-        result["ndwi_map"] = map_url(result.get("ndwi_map"))
+        for key in ("ndvi_map", "ndwi_map"):
+            path = ENVIRONMENTAL_DIR / Path(str(result.get(key) or "")).name
+            if result.get(key) and path.is_file():
+                with Image.open(path) as image:
+                    store_image(path.name, image, "PNG")
+                path.unlink()
+            result[key] = map_url(result.get(key))
 
         if not result.get("warning"):
             result["warning"] = (
@@ -529,6 +567,10 @@ def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
     except Exception as error:
         print("Environmental analysis error:", repr(error))
         raise HTTPException(status_code=500, detail=f"Environmental analysis failed: {str(error)}")
+    finally:
+        # The downloads are also kept in the satellite cache.
+        before_path.unlink(missing_ok=True)
+        after_path.unlink(missing_ok=True)
 
 
 @app.get("/environmental/analyses")
@@ -689,11 +731,9 @@ async def analyze_images(
 
         result_id = uuid4().hex[:12]
         mask_filename = f"{result_id}_mask.png"
-        overlay_filename = f"{result_id}_overlay.png"
-        mask_path = OUTPUT_DIR / mask_filename
-        overlay_path = OUTPUT_DIR / overlay_filename
-        mask_image.save(mask_path, compress_level=1)
-        overlay_image.save(overlay_path, compress_level=1)
+        overlay_filename = f"{result_id}_overlay.jpg"
+        store_image(mask_filename, mask_image, "PNG")
+        store_image(overlay_filename, overlay_image, "JPEG")
 
         total_pixels = int(prediction_mask.size)
         changed_count = int(np.count_nonzero(prediction_mask))
@@ -705,8 +745,9 @@ async def analyze_images(
             "site_id": site_id,
             "before_filename": before_image.filename,
             "after_filename": after_image.filename,
-            "mask_path": str(mask_path),
-            "overlay_path": str(overlay_path),
+            # Names in the stored_files table (older rows hold disk paths).
+            "mask_path": mask_filename,
+            "overlay_path": overlay_filename,
             "model_name": model_name,
             "threshold": model.decision_threshold,
             "total_pixels": total_pixels,
@@ -761,7 +802,16 @@ def download_analysis_report(analysis_id: int):
     if analysis is None:
         raise HTTPException(status_code=404, detail="Analysis record not found.")
     try:
-        report_path = generate_analysis_report(analysis)
+        with TemporaryDirectory() as folder:
+            # The report reads its images from files.
+            for key in ("mask_path", "overlay_path"):
+                name = Path(str(analysis.get(key) or "")).name
+                stored = get_file(name) if FILE_NAME.match(name) else None
+                if stored:
+                    path = Path(folder) / name
+                    path.write_bytes(stored[0])
+                    analysis[key] = str(path)
+            report_path = generate_analysis_report(analysis)
         return FileResponse(
             path=str(report_path),
             media_type="application/pdf",

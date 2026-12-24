@@ -38,11 +38,15 @@ def fake_satellite(bbox, start_date, end_date, output_file, **_):
     return output_file
 
 
-@pytest.fixture
-def db_path(tmp_path, monkeypatch):
+# Every test runs twice: with Python's sqlite3, used on your own computer, and
+# with Turso's libsql library, used when the data is hosted on Turso.
+@pytest.fixture(params=["sqlite", "libsql"])
+def db_path(request, tmp_path, monkeypatch):
     path = tmp_path / "test.db"
+    database.close_connections()
+    request.addfinalizer(database.close_connections)
+    monkeypatch.setattr(database, "ENGINE", request.param)
     monkeypatch.setattr(database, "DB_PATH", path)
-    monkeypatch.setattr(backend, "DB_PATH", path)
     monkeypatch.setattr(backend, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(backend, "ENVIRONMENTAL_DIR", tmp_path)
     monkeypatch.setattr(backend, "fetch_satellite_image_with_scl", fake_satellite)
@@ -260,3 +264,23 @@ def test_deleted_starter_sites_stay_deleted(client):
     assert client.delete(f"/sites/{first}").status_code == 200
     database.initialize_database()  # what every restart does
     assert first not in [site["id"] for site in client.get("/sites").json()]
+
+
+def test_result_images_are_kept_in_the_database(client, tmp_path):
+    analysis = upload(client, png(), png()).json()
+    for url in analysis["results"].values():
+        assert client.get(url).status_code == 200
+    # Nothing left on disk that a restart on a free host would wipe.
+    assert not list(tmp_path.glob("*_mask.png")) and not list(tmp_path.glob("*_overlay.*"))
+    assert client.get("/outputs/missing.png").status_code == 404
+    assert client.get("/outputs/..%2Ftest.db").status_code == 404
+
+
+def test_deleting_a_site_keeps_its_analyses(client):
+    site_id = client.post("/sites", json=SITE).json()["site_id"]
+    response = client.post("/analyze", data={"site_id": site_id}, files={
+        "before_image": ("b.png", png(), "image/png"), "after_image": ("a.png", png(), "image/png"),
+    })
+    client.delete(f"/sites/{site_id}")
+    analysis = client.get(f"/analyses/{response.json()['analysis_id']}").json()
+    assert analysis["site_id"] is None

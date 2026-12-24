@@ -39,7 +39,9 @@ export default function App() {
   if (checking) {
     return (
       <p className="min-h-screen flex items-center justify-center p-5 text-center text-slate-400">
-        {offline ? "Cannot reach the server. Trying again..." : "Loading..."}
+        {offline
+          ? "Cannot reach the server. If it was asleep, it can take a minute to wake up. Trying again..."
+          : "Loading..."}
       </p>
     );
   }
