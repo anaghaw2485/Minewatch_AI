@@ -3,6 +3,15 @@
 Satellite monitoring for mining sites. Register a site on a map, compare two
 time periods, and review changes in land, vegetation and water.
 
+![Change detection result](docs/screenshots/analysis.png)
+
+| Overview | Sites on the map | On a phone |
+| --- | --- | --- |
+| ![Overview](docs/screenshots/overview.png) | ![Map](docs/screenshots/map.png) | ![Phone](docs/screenshots/phone.png) |
+
+The result above is from a MineNetCD test location that the model never saw in
+training. Red marks the pixels the model thinks changed.
+
 ## What it does
 
 | Page | What you get |
@@ -13,8 +22,8 @@ time periods, and review changes in land, vegetation and water.
 | Environmental Alerts | Opens an alert when 15% or more of an uploaded image is marked as changed |
 | Analytics, Reports | Trends across analyses and downloadable PDF reports |
 
-**Built with:** React + Vite + Tailwind, FastAPI, SQLite, ONNX Runtime,
-Copernicus Sentinel-2.
+**Built with:** PyTorch (training), ONNX Runtime (serving), FastAPI, React + Vite +
+Tailwind, Leaflet maps, SQLite or Turso, Copernicus Sentinel-2.
 
 ## Run it on your computer
 
@@ -44,6 +53,11 @@ npm run dev
 ```
 
 Open http://localhost:5173.
+
+A new database starts with 12 well-known open-pit mines on the map: coal, copper,
+gold, iron ore, diamonds and lignite, in India, the Americas, Australia, Europe
+and Asia. Their coordinates are approximate. To add them to a database made
+before they existed, run `python sample_sites.py`. It adds only the missing ones.
 
 **3. Satellite access.** Environmental Monitoring needs a free
 [Copernicus Data Space](https://dataspace.copernicus.eu/) account. Create an OAuth
