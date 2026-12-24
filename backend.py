@@ -67,9 +67,21 @@ ALLOWED_ORIGINS = [
 MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
 # A small file can still unpack into a huge image, so limit pixels too.
 MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_IMAGE_MEGAPIXELS", "25"))
+# Larger images are shrunk to this size before the model runs; 0 keeps full size.
+# Small servers need it: the model's time and memory grow with the pixel count.
+ANALYSIS_MEGAPIXELS = float(os.getenv("MINEWATCH_ANALYSIS_MEGAPIXELS", "0"))
 
 
 db_connect = get_connection
+
+
+def shrunk_size(size):
+    """The size an image is analysed at: its own, or smaller with the same shape."""
+    width, height = size
+    if ANALYSIS_MEGAPIXELS <= 0 or width * height <= ANALYSIS_MEGAPIXELS * 1_000_000:
+        return size
+    scale = (ANALYSIS_MEGAPIXELS * 1_000_000 / (width * height)) ** 0.5
+    return max(1, int(width * scale)), max(1, int(height * scale))
 
 # Result images are kept in the database, at most this many pixels on the long
 # side, so they survive on hosts that wipe their disk at every restart.
@@ -704,10 +716,17 @@ async def analyze_images(
             raise
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid image file.")
+        del before_bytes, after_bytes
         timings["image_decode_seconds"] = round(perf_counter() - stage_started, 3)
 
         if before.size != after.size:
             raise HTTPException(status_code=400, detail="Before and After images must have identical dimensions.")
+
+        original_size = before.size
+        analysis_size = shrunk_size(before.size)
+        if analysis_size != before.size:
+            before = before.resize(analysis_size, Image.Resampling.LANCZOS)
+            after = after.resize(analysis_size, Image.Resampling.LANCZOS)
 
         stage_started = perf_counter()
         prediction_mask, model_name = predict_change(before, after, model=model)
@@ -775,6 +794,8 @@ async def analyze_images(
             "device": DEVICE_INFO,
             "threshold": model.decision_threshold,
             "image_dimensions": {"width": before.width, "height": before.height},
+            "original_dimensions": {"width": original_size[0], "height": original_size[1]},
+            "resized": original_size != before.size,
             "metrics": {
                 "total_pixels": total_pixels,
                 "changed_pixels": changed_count,
