@@ -21,8 +21,9 @@ CLIENT_SECRET = os.getenv("CDSE_CLIENT_SECRET")
 
 # Reuse downloaded products across repeated analyses. Cache key includes AOI,
 # date window, cloud limit and evalscript so incompatible products are not reused.
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-CACHE_DIR = PROJECT_DIR / "cache" / "satellite"
+from storage import CACHE_DIR as DATA_CACHE_DIR
+
+CACHE_DIR = DATA_CACHE_DIR / "satellite"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 _token_lock = threading.Lock()

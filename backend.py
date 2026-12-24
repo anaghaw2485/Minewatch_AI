@@ -25,6 +25,7 @@ from ml.satellite_api import fetch_satellite_image_with_scl
 from ml.change_detection import analyze_satellite_pair
 
 import auth
+from storage import OUTPUTS_DIR
 from database import (
     initialize_database,
     save_analysis,
@@ -46,9 +47,8 @@ from reports.report_generator import generate_analysis_report
 # ============================================================
 # CONFIGURATION
 # ============================================================
-BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = BASE_DIR / "outputs" / "api_results"
-ENVIRONMENTAL_DIR = BASE_DIR / "outputs" / "change_detection"
+OUTPUT_DIR = OUTPUTS_DIR / "api_results"
+ENVIRONMENTAL_DIR = OUTPUTS_DIR / "change_detection"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 ENVIRONMENTAL_DIR.mkdir(parents=True, exist_ok=True)
 DEVICE_INFO = "CPU"
@@ -62,6 +62,8 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
+# A small file can still unpack into a huge image, so limit pixels too.
+MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_IMAGE_MEGAPIXELS", "25"))
 
 
 def db_connect():
@@ -640,13 +642,24 @@ async def analyze_images(
             raise HTTPException(status_code=400, detail="Uploaded image is empty.")
 
         stage_started = perf_counter()
+
+        def decode(data):
+            with Image.open(BytesIO(data)) as source:
+                # The size is known before the pixels are unpacked.
+                if source.width * source.height > MAX_IMAGE_MEGAPIXELS * 1_000_000:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Each image must be below {MAX_IMAGE_MEGAPIXELS:g} megapixels.",
+                    )
+                image = source.convert("RGB")
+                image.load()
+                return image
+
         try:
-            with Image.open(BytesIO(before_bytes)) as before_source:
-                before = before_source.convert("RGB")
-                before.load()
-            with Image.open(BytesIO(after_bytes)) as after_source:
-                after = after_source.convert("RGB")
-                after.load()
+            before = decode(before_bytes)
+            after = decode(after_bytes)
+        except HTTPException:
+            raise
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid image file.")
         timings["image_decode_seconds"] = round(perf_counter() - stage_started, 3)

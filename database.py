@@ -7,9 +7,10 @@ from pathlib import Path
 # DATABASE CONFIGURATION
 # ==========================================
 
-BASE_DIR = Path(__file__).resolve().parent
-# Deployments can point this at a persistent disk.
-DB_PATH = Path(os.getenv("MINEWATCH_DB_PATH") or BASE_DIR / "minewatch.db")
+from storage import DATA_DIR
+
+# MINEWATCH_DB_PATH overrides the usual place, inside MINEWATCH_DATA_DIR.
+DB_PATH = Path(os.getenv("MINEWATCH_DB_PATH") or DATA_DIR / "minewatch.db")
 
 
 # ==========================================
@@ -30,6 +31,11 @@ def get_connection():
 def initialize_database():
 
     with get_connection() as conn:
+
+        # Starter sites go only into a new database, so deleted ones stay deleted.
+        is_new_database = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mining_sites'"
+        ).fetchone() is None
 
         # ----------------------------------
         # MINING SITES
@@ -168,11 +174,12 @@ def initialize_database():
             ("America1", "America Mining Site 01", "America")
         ]
 
-        conn.executemany("""
-            INSERT OR IGNORE INTO mining_sites
-            (site_code, site_name, location)
-            VALUES (?, ?, ?)
-        """, sites)
+        if is_new_database:
+            conn.executemany("""
+                INSERT OR IGNORE INTO mining_sites
+                (site_code, site_name, location)
+                VALUES (?, ?, ?)
+            """, sites)
 
     print("MineWatch AI database initialized!")
 

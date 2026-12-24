@@ -63,6 +63,7 @@ python manage_users.py list
 ```
 
 A login lasts 7 days. After 10 wrong passwords in a row, that name has to wait 15 minutes.
+Back up the database at any time with `python backup_db.py`, even while the app runs.
 
 On a host where you cannot run commands, set `MINEWATCH_ADMIN_USERNAME` and
 `MINEWATCH_ADMIN_PASSWORD`. They create the first admin when there are no accounts yet,
@@ -78,8 +79,40 @@ pytest
 ## Settings
 
 `.env.example` lists the backend settings and `frontend/.env.example` the
-frontend's. When deploying, set `VITE_API_URL` before building the frontend and
-`MINEWATCH_ALLOWED_ORIGINS` on the backend.
+frontend's. Everything the app saves (the database, result images, reports and
+the satellite download cache) goes into `MINEWATCH_DATA_DIR`, which defaults to
+the project folder.
+
+## Deploying on Render
+
+[`render.yaml`](render.yaml) sets up two services: the API, with a 1 GB persistent
+disk for everything it saves, and the website. The API needs Render's Starter plan
+(about $7 a month, plus about $0.25 a month for the disk), because free services
+cannot keep a disk. The website is free.
+
+1. Push the branch you want to deploy to GitHub.
+2. In Render, choose **New > Blueprint**, connect the repository and pick the
+   branch. Render reads `render.yaml`.
+3. Render asks for four values. Choose an admin username and a password of at
+   least 10 characters. Enter your Copernicus client ID and secret, or leave them
+   empty if you will not use Environmental Monitoring.
+4. Wait for both services to deploy, then open the website and log in.
+
+`render.yaml` assumes the addresses `https://minewatch-api.onrender.com` and
+`https://minewatch-web.onrender.com`. If Render gives either service a different
+address (shown at the top of its page), update `MINEWATCH_ALLOWED_ORIGINS` on the
+API or `VITE_API_URL` on the website, then redeploy that service.
+
+**Keeping the data safe.** Render snapshots the disk every 24 hours and keeps each
+snapshot for 7 days. You can restore one from the API's **Disks** page, which
+replaces everything written since. For a copy you keep yourself, open the API's
+**Shell** in Render and run `python backup_db.py`. It saves a consistent copy into
+`/var/data/backups`, keeping the newest 14. A service with a disk runs as one
+instance and is briefly offline during each deploy.
+
+**After the first start**, the admin username and password settings do nothing,
+because an account already exists. Manage accounts from the API's Shell with
+`python manage_users.py`.
 
 ## The AI model and its limits
 

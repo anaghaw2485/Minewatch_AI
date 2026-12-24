@@ -15,8 +15,9 @@ import matplotlib.pyplot as plt
 # CONFIGURATION
 # ==========================================
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-OUTPUT_DIR = BASE_DIR / "outputs" / "change_detection"
+from storage import OUTPUTS_DIR
+
+OUTPUT_DIR = OUTPUTS_DIR / "change_detection"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 VALID_SCL_CLASSES = (2, 4, 5, 6)

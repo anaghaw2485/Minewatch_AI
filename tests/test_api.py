@@ -219,3 +219,44 @@ def test_secrets_are_stored_hashed(client, db_path):
     assert PASSWORD not in stored and token not in stored
     with pytest.raises(ValueError):
         auth.add_user("weak", "short", auth.ADMIN)
+
+
+def test_huge_images_are_refused_before_unpacking(client, monkeypatch):
+    monkeypatch.setattr(backend, "MAX_IMAGE_MEGAPIXELS", 0.05)  # the test images have 0.09
+    response = upload(client, png(), png())
+    assert response.status_code == 413
+    assert "megapixels" in response.json()["detail"]
+
+
+def test_backup_is_a_working_copy(client, db_path, tmp_path, monkeypatch):
+    import backup_db
+    monkeypatch.setattr(backup_db, "DB_PATH", db_path)
+    target = tmp_path / "copy.db"
+    monkeypatch.setattr("sys.argv", ["backup_db.py", str(target)])
+    backup_db.main()
+    with sqlite3.connect(target) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mining_sites").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+
+
+def test_one_setting_moves_all_stored_files(tmp_path):
+    import os
+    import subprocess
+    import sys
+    code = (
+        "import backend, database, ml.satellite_api as s, reports.report_generator as r;"
+        "print(database.DB_PATH, backend.OUTPUT_DIR, s.CACHE_DIR, r.REPORT_DIR, sep='|')"
+    )
+    env = {**os.environ, "MINEWATCH_DATA_DIR": str(tmp_path)}
+    env.pop("MINEWATCH_DB_PATH", None)
+    output = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                            text=True, check=True).stdout.strip().splitlines()[-1]
+    for path in output.split("|"):
+        assert path.startswith(str(tmp_path)), path
+
+
+def test_deleted_starter_sites_stay_deleted(client):
+    first = client.get("/sites").json()[0]["id"]
+    assert client.delete(f"/sites/{first}").status_code == 200
+    database.initialize_database()  # what every restart does
+    assert first not in [site["id"] for site in client.get("/sites").json()]
