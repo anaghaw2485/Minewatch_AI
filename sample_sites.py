@@ -53,6 +53,36 @@ def insert_missing(conn):
     return len(missing)
 
 
+# The three placeholder sites older versions started with, without coordinates.
+OLD_PLACEHOLDERS = [
+    ("India_03", "India Mining Site 03"),
+    ("India_06", "India Mining Site 06"),
+    ("America1", "America Mining Site 01"),
+]
+
+
+def remove_old_placeholders(conn):
+    """Delete the old placeholder sites, but only those nobody has used or edited."""
+    removed = 0
+    for code, name in OLD_PLACEHOLDERS:
+        row = conn.execute(
+            "SELECT id FROM mining_sites WHERE site_code = ? AND site_name = ? "
+            "AND latitude IS NULL AND longitude IS NULL",
+            (code, name),
+        ).fetchone()
+        if row is None:
+            continue
+        site_id = row[0]
+        used = any(
+            conn.execute(f"SELECT 1 FROM {table} WHERE site_id = ? LIMIT 1", (site_id,)).fetchone()
+            for table in ("analyses", "environmental_analyses", "environmental_alerts")
+        )
+        if not used:
+            conn.execute("DELETE FROM mining_sites WHERE id = ?", (site_id,))
+            removed += 1
+    return removed
+
+
 def main():
     load_dotenv()  # before database.py reads its settings
     from database import get_connection, initialize_database

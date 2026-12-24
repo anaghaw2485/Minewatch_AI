@@ -65,8 +65,9 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
-# A small file can still unpack into a huge image, so limit pixels too.
-MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_IMAGE_MEGAPIXELS", "25"))
+# A small file can still unpack into a huge image, so limit pixels too. (A new
+# name: an older MINEWATCH_MAX_IMAGE_MEGAPIXELS left on a host is ignored.)
+MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_DECODE_MEGAPIXELS", "50"))
 # Larger images are shrunk to this size before the model runs; 0 keeps full size.
 # Small servers need it: the model's time and memory grow with the pixel count.
 ANALYSIS_MEGAPIXELS = float(os.getenv("MINEWATCH_ANALYSIS_MEGAPIXELS", "0"))
@@ -703,15 +704,21 @@ async def analyze_images(
                 if source.width * source.height > MAX_IMAGE_MEGAPIXELS * 1_000_000:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"Each image must be below {MAX_IMAGE_MEGAPIXELS:g} megapixels.",
+                        detail=(
+                            f"This image is too large ({source.width} × {source.height}). "
+                            "Reload the page and choose it again: the page shrinks big images before upload."
+                        ),
                     )
+                uploaded_size = source.size
+                # A JPEG can be unpacked at a smaller size directly, which saves memory.
+                source.draft("RGB", shrunk_size(source.size))
                 image = source.convert("RGB")
                 image.load()
-                return image
+                return image, uploaded_size
 
         try:
-            before = decode(before_bytes)
-            after = decode(after_bytes)
+            before, original_size = decode(before_bytes)
+            after, _ = decode(after_bytes)
         except HTTPException:
             raise
         except Exception:
@@ -733,7 +740,6 @@ async def analyze_images(
             # Same area at a different resolution: match the after image to the before.
             after = after.resize(before.size, Image.Resampling.LANCZOS)
 
-        original_size = before.size
         analysis_size = shrunk_size(before.size)
         if analysis_size != before.size:
             before = before.resize(analysis_size, Image.Resampling.LANCZOS)
@@ -806,7 +812,7 @@ async def analyze_images(
             "threshold": model.decision_threshold,
             "image_dimensions": {"width": before.width, "height": before.height},
             "original_dimensions": {"width": original_size[0], "height": original_size[1]},
-            "resized": original_size != before.size,
+            "resized": tuple(original_size) != before.size,
             "metrics": {
                 "total_pixels": total_pixels,
                 "changed_pixels": changed_count,
