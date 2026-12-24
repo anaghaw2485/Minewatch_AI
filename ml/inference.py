@@ -5,7 +5,6 @@ import time
 from threading import Lock
 
 import numpy as np
-import torch
 from PIL import Image, ImageFilter
 
 try:
@@ -13,7 +12,14 @@ try:
 except ImportError:
     ort = None
 
-from .model import SiameseUNet
+# PyTorch is only the fallback engine. The server runs on ONNX Runtime alone,
+# so PyTorch (several hundred MB) need not be installed to deploy.
+try:
+    import torch
+    from .model import SiameseUNet
+except ImportError:
+    torch = None
+    SiameseUNet = None
 
 
 # =====================================
@@ -26,7 +32,7 @@ CHECKPOINT_PATH = BASE_DIR / "checkpoints" / "best_model.pth"
 ONNX_PATH = BASE_DIR / "checkpoints" / "minewatch_siamese.onnx"
 THRESHOLD_PATH = BASE_DIR / "checkpoints" / "decision_threshold.json"
 
-DEVICE = torch.device("cpu")
+DEVICE = "cpu"
 
 PATCH_SIZE = 256
 
@@ -42,7 +48,8 @@ BATCH_SIZE = max(
     1, int(os.getenv("MINEWATCH_INFERENCE_BATCH_SIZE", "4"))
 )
 
-torch.set_num_threads(CPU_THREADS)
+if torch is not None:
+    torch.set_num_threads(CPU_THREADS)
 
 _MODEL = None
 _MODEL_LOAD_ATTEMPTED = False
@@ -138,6 +145,12 @@ def load_model_if_available(force_reload=False):
         # PYTORCH FALLBACK
         # =================================
 
+        if torch is None:
+
+            print("PyTorch is not installed; no fallback model available.")
+            _MODEL = None
+            return None
+
         if not CHECKPOINT_PATH.exists():
 
             print("No trained model checkpoint found.")
@@ -146,24 +159,17 @@ def load_model_if_available(force_reload=False):
 
         try:
 
-            model = SiameseUNet(
-                widths=(16, 32, 64, 128)
-            ).to(DEVICE)
+            checkpoint = torch.load(
+                CHECKPOINT_PATH,
+                map_location=DEVICE,
+                weights_only=True
+            )
 
-            try:
-
-                checkpoint = torch.load(
-                    CHECKPOINT_PATH,
-                    map_location=DEVICE,
-                    weights_only=True
-                )
-
-            except TypeError:
-
-                checkpoint = torch.load(
-                    CHECKPOINT_PATH,
-                    map_location=DEVICE
-                )
+            # The first model was saved without its widths.
+            widths = (16, 32, 64, 128)
+            if isinstance(checkpoint, dict):
+                widths = tuple(checkpoint.get("widths", widths))
+            model = SiameseUNet(widths=widths).to(DEVICE)
 
             state_dict = (
                 checkpoint["model_state_dict"]
@@ -200,112 +206,53 @@ def predict_with_onnx(before, after, model):
 
     started_at = time.perf_counter()
 
-    before_array = np.asarray(
-        before.convert("RGB"),
-        dtype=np.uint8
-    )
-
-    after_array = np.asarray(
-        after.convert("RGB"),
-        dtype=np.uint8
-    )
-
+    before_array = np.asarray(before.convert("RGB"), dtype=np.uint8)
+    after_array = np.asarray(after.convert("RGB"), dtype=np.uint8)
     height, width, _ = before_array.shape
 
-    pad_h = (PATCH_SIZE - height % PATCH_SIZE) % PATCH_SIZE
-    pad_w = (PATCH_SIZE - width % PATCH_SIZE) % PATCH_SIZE
+    pad = ((0, -height % PATCH_SIZE), (0, -width % PATCH_SIZE), (0, 0))
+    before_array = np.pad(before_array, pad, mode="reflect")
+    after_array = np.pad(after_array, pad, mode="reflect")
+    prediction_mask = np.zeros(before_array.shape[:2], dtype=bool)
 
-    if pad_h or pad_w:
+    corners = [
+        (y, x)
+        for y in range(0, before_array.shape[0], PATCH_SIZE)
+        for x in range(0, before_array.shape[1], PATCH_SIZE)
+    ]
 
-        before_array = np.pad(
-            before_array,
-            ((0, pad_h), (0, pad_w), (0, 0)),
-            mode="reflect"
-        )
+    # Older exports take a fixed number of tiles; newer ones take any number.
+    tiles_per_run = model.session.get_inputs()[0].shape[0]
+    if not isinstance(tiles_per_run, int):
+        tiles_per_run = BATCH_SIZE
 
-        after_array = np.pad(
-            after_array,
-            ((0, pad_h), (0, pad_w), (0, 0)),
-            mode="reflect"
-        )
+    def stack(image, group):
+        tiles = np.stack([image[y:y + PATCH_SIZE, x:x + PATCH_SIZE] for y, x in group])
+        return np.ascontiguousarray(tiles.transpose(0, 3, 1, 2), dtype=np.float32) / 255.0
 
-    padded_height, padded_width, _ = before_array.shape
+    for start in range(0, len(corners), tiles_per_run):
+        group = corners[start:start + tiles_per_run]
+        before_input = stack(before_array, group)
+        after_input = stack(after_array, group)
+        missing = tiles_per_run - len(group)
+        if missing and isinstance(model.session.get_inputs()[0].shape[0], int):
+            # A fixed-size model needs a full batch; the extra tiles are ignored.
+            before_input = np.concatenate([before_input, np.repeat(before_input[-1:], missing, 0)])
+            after_input = np.concatenate([after_input, np.repeat(after_input[-1:], missing, 0)])
 
-    rows = padded_height // PATCH_SIZE
-    columns = padded_width // PATCH_SIZE
-
-    total_patches = rows * columns
-
-    prediction_mask = np.zeros(
-        (padded_height, padded_width),
-        dtype=np.uint8
-    )
-
-    processed = 0
-
-    # ONNX model was exported with fixed batch size 1.
-    for y in range(0, padded_height, PATCH_SIZE):
-
-        for x in range(0, padded_width, PATCH_SIZE):
-
-            before_patch = before_array[
-                y:y + PATCH_SIZE,
-                x:x + PATCH_SIZE
-            ]
-
-            after_patch = after_array[
-                y:y + PATCH_SIZE,
-                x:x + PATCH_SIZE
-            ]
-
-            # HWC -> NCHW
-            before_input = np.ascontiguousarray(
-                before_patch.transpose(2, 0, 1)[None, ...],
-                dtype=np.float32
-            ) / 255.0
-
-            after_input = np.ascontiguousarray(
-                after_patch.transpose(2, 0, 1)[None, ...],
-                dtype=np.float32
-            ) / 255.0
-
-            # ONNX inference
-            logits = model.session.run(
-                None,
-                {
-                    "before": before_input,
-                    "after": after_input
-                }
-            )[0]
-
-            # Sigmoid
-            logits = np.clip(logits, -80, 80)
-
-            probabilities = 1.0 / (1.0 + np.exp(-logits))
-
-            predictions = (
-                probabilities[0, 0] >= model.decision_threshold
-            )
-
-            prediction_mask[
-                y:y + PATCH_SIZE,
-                x:x + PATCH_SIZE
-            ] = predictions.astype(np.uint8)
-
-            processed += 1
-
-    prediction_mask = prediction_mask[:height, :width].astype(bool)
+        logits = model.session.run(None, {"before": before_input, "after": after_input})[0]
+        # sigmoid(logit) >= threshold, without computing the sigmoid
+        threshold = min(max(model.decision_threshold, 1e-6), 1 - 1e-6)
+        changed = logits[:, 0] >= np.log(threshold / (1 - threshold))
+        for (y, x), tile in zip(group, changed):
+            prediction_mask[y:y + PATCH_SIZE, x:x + PATCH_SIZE] = tile
 
     elapsed = time.perf_counter() - started_at
-
     print(
-        f"ONNX inference completed: "
-        f"{processed}/{total_patches} patches "
-        f"in {elapsed:.2f}s "
+        f"ONNX inference completed: {len(corners)} patches in {elapsed:.2f}s "
         f"(threads={ORT_THREADS})."
     )
-
-    return prediction_mask
+    return prediction_mask[:height, :width]
 
 
 # =====================================

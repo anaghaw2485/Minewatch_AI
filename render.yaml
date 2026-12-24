@@ -1,0 +1,67 @@
+# Render Blueprint, free plan: the API and the website.
+# Set up with Render's dashboard: New > Blueprint, then pick this repository.
+# Free services lose their disk at every restart, so the data lives in Turso.
+services:
+  - type: web
+    name: minewatch-api
+    runtime: python
+    # Sleeps after 15 idle minutes; the next visit waits about a minute.
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      # The Turso database that keeps accounts, sites, results and images.
+      # Asked for during setup.
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      # The website's address. Change it if Render gives the site another one.
+      - key: MINEWATCH_ALLOWED_ORIGINS
+        value: https://minewatch-web.onrender.com
+      # Creates the first admin on the first start. Asked for during setup.
+      - key: MINEWATCH_ADMIN_USERNAME
+        sync: false
+      - key: MINEWATCH_ADMIN_PASSWORD
+        sync: false
+      # Copernicus account, for Environmental Monitoring. Asked for during setup.
+      - key: CDSE_CLIENT_ID
+        sync: false
+      - key: CDSE_CLIENT_SECRET
+        sync: false
+      # The free plan has a fraction of a CPU.
+      - key: MINEWATCH_ORT_THREADS
+        value: "1"
+      # Keeps one analysis to a few minutes and inside the 512 MB of memory.
+      - key: MINEWATCH_MAX_IMAGE_MEGAPIXELS
+        value: "4"
+
+  - type: web
+    name: minewatch-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      # The API's address. Change it if Render gives the API another one.
+      - key: VITE_API_URL
+        value: https://minewatch-api.onrender.com
+    # Every page address is handled by the app itself.
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin

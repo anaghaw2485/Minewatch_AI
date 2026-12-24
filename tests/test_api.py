@@ -1,0 +1,286 @@
+"""API tests. They use a temporary database and fake satellite images, so no
+Copernicus account or internet connection is needed."""
+import io
+import sqlite3
+
+import numpy as np
+import pytest
+import rasterio
+from fastapi.testclient import TestClient
+from PIL import Image
+from rasterio.transform import from_origin
+
+import auth
+import backend
+import database
+
+PASSWORD = "correct horse battery"
+SITE = {
+    "site_code": "JHARIA_01", "site_name": "Jharia", "location": "Jharkhand",
+    "latitude": 23.75, "longitude": 86.42,
+}
+PERIODS = {
+    "before_start": "2020-01-01", "before_end": "2020-12-31",
+    "after_start": "2025-01-01", "after_end": "2025-12-31",
+}
+
+
+def fake_satellite(bbox, start_date, end_date, output_file, **_):
+    """Six-band GeoTIFF: healthy vegetation in 2020, bare ground later."""
+    nir = 0.45 if start_date.startswith("2020") else 0.20
+    values = (0.05, 0.08, 0.10, nir, 0.20, 4)
+    bands = np.stack([np.full((64, 64), v, dtype="float32") for v in values])
+    with rasterio.open(
+        output_file, "w", driver="GTiff", height=64, width=64, count=6,
+        dtype="float32", crs="EPSG:4326", transform=from_origin(86, 24, 0.001, 0.001),
+    ) as dst:
+        dst.write(bands)
+    return output_file
+
+
+# Every test runs twice: with Python's sqlite3, used on your own computer, and
+# with Turso's libsql library, used when the data is hosted on Turso.
+@pytest.fixture(params=["sqlite", "libsql"])
+def db_path(request, tmp_path, monkeypatch):
+    path = tmp_path / "test.db"
+    database.close_connections()
+    request.addfinalizer(database.close_connections)
+    monkeypatch.setattr(database, "ENGINE", request.param)
+    monkeypatch.setattr(database, "DB_PATH", path)
+    monkeypatch.setattr(backend, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(backend, "ENVIRONMENTAL_DIR", tmp_path)
+    monkeypatch.setattr(backend, "fetch_satellite_image_with_scl", fake_satellite)
+    monkeypatch.setenv("MINEWATCH_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("MINEWATCH_ADMIN_PASSWORD", PASSWORD)
+    monkeypatch.setattr(auth, "_failures", {})
+    return path
+
+
+def log_in(client, username="admin", password=PASSWORD):
+    response = client.post("/auth/login", json={"username": username, "password": password})
+    if response.status_code == 200:
+        client.headers["Authorization"] = f"Bearer {response.json()['token']}"
+    return response
+
+
+@pytest.fixture
+def visitor(db_path):
+    """Someone who has the link but no account."""
+    with TestClient(backend.app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def client(visitor):
+    assert log_in(visitor).status_code == 200
+    return visitor
+
+
+def png(width=300, height=300):
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), (120, 110, 90)).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def upload(client, before, after):
+    return client.post("/analyze", files={
+        "before_image": ("before.png", before, "image/png"),
+        "after_image": ("after.png", after, "image/png"),
+    })
+
+
+def test_model_is_loaded(client):
+    assert client.get("/health").json()["model_loaded"] is True
+
+
+def test_site_create_edit_delete(client):
+    site_id = client.post("/sites", json=SITE).json()["site_id"]
+    assert client.get(f"/sites/{site_id}").json()["latitude"] == 23.75
+    assert client.post("/sites", json=SITE).status_code == 409
+
+    edited = {**SITE, "site_name": "Jharia East", "longitude": 86.5}
+    assert client.put(f"/sites/{site_id}", json=edited).status_code == 200
+    site = client.get(f"/sites/{site_id}").json()
+    assert (site["site_name"], site["longitude"]) == ("Jharia East", 86.5)
+
+    client.delete(f"/sites/{site_id}")
+    assert client.get(f"/sites/{site_id}").status_code == 404
+
+
+def test_environmental_result_is_saved_and_readable(client):
+    site_id = client.post("/sites", json=SITE).json()["site_id"]
+    response = client.post("/environmental/analyze", json={"site_id": site_id, **PERIODS})
+    assert response.status_code == 200
+    analysis = response.json()["analysis"]
+    # NDVI falls from 0.6364 to 0.3333
+    assert analysis["mean_ndvi_change"] == pytest.approx(-0.303, abs=0.001)
+
+    history = client.get(f"/environmental/analyses?site_id={site_id}")
+    assert history.status_code == 200
+    assert history.json()[0]["mean_ndvi_change"] == analysis["mean_ndvi_change"]
+    detail = client.get(f"/environmental/analyses/{analysis['analysis_id']}")
+    assert detail.json()["before_start"] == "2020-01-01"
+    assert client.get("/environmental/analyses/missing").status_code == 404
+
+
+def test_existing_database_is_upgraded_without_losing_rows(db_path):
+    database.initialize_database()  # the older table layout
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO environmental_analyses (site_id, start_date, end_date, mean_ndvi_change) "
+            "VALUES (1, '2020-01-01', '2025-01-01', -0.2)"
+        )
+    with TestClient(backend.app) as client:
+        log_in(client)
+        rows = client.get("/environmental/analyses").json()
+    assert [row["mean_ndvi_change"] for row in rows] == [-0.2]
+
+
+def test_site_without_coordinates_is_rejected(client):
+    site_id = client.get("/sites").json()[0]["id"]
+    response = client.post("/environmental/analyze", json={"site_id": site_id, **PERIODS})
+    assert response.status_code == 400
+
+
+def test_change_detection_and_pdf_report(client):
+    response = upload(client, png(), png())
+    assert response.status_code == 200
+    # Two identical plain images contain no change.
+    assert response.json()["metrics"]["changed_area_percentage"] == 0
+    report = client.get(f"/reports/analysis/{response.json()['analysis_id']}")
+    assert report.content.startswith(b"%PDF")
+
+
+def test_bad_uploads_are_rejected(client, monkeypatch):
+    assert upload(client, png(), png(200, 300)).status_code == 400
+    assert upload(client, b"not an image", png()).status_code == 400
+    monkeypatch.setattr(backend, "MAX_UPLOAD_MB", 0)
+    assert upload(client, png(), png()).status_code == 413
+
+
+def test_every_route_needs_a_login(visitor):
+    for path, operations in backend.app.openapi()["paths"].items():
+        if path in backend.PUBLIC_PATHS:
+            continue
+        for method in operations:
+            url = path.replace("{site_id}", "1").replace("{analysis_id}", "1").replace("{alert_id}", "1")
+            assert visitor.request(method, url).status_code == 401, f"{method} {path}"
+    for url in ("/outputs/x.png", "/environmental-assets/x.png"):
+        assert visitor.get(url).status_code == 401
+    visitor.headers["Authorization"] = "Bearer made-up"
+    assert visitor.delete("/sites/1").status_code == 401
+    assert len(database.get_sites()) == 3
+
+
+def test_browser_can_read_the_login_error(visitor):
+    origin = {"Origin": backend.ALLOWED_ORIGINS[0]}
+    response = visitor.get("/sites", headers=origin)
+    assert response.headers["access-control-allow-origin"] == origin["Origin"]
+    preflight = visitor.options("/sites/1", headers={
+        **origin, "Access-Control-Request-Method": "DELETE",
+        "Access-Control-Request-Headers": "authorization",
+    })
+    assert preflight.status_code == 200
+
+
+def test_viewer_can_look_but_not_change(visitor):
+    auth.add_user("guest", PASSWORD, auth.VIEWER)
+    assert log_in(visitor, "guest").json()["user"] == {"username": "guest", "role": "viewer"}
+    assert visitor.get("/sites").status_code == 200
+    assert visitor.delete("/sites/1").status_code == 403
+    assert visitor.post("/sites", json=SITE).status_code == 403
+    assert upload(visitor, png(), png()).status_code == 403
+    assert visitor.post("/auth/logout").status_code == 200
+
+
+def test_login_ends_on_logout_expiry_and_password_change(visitor, monkeypatch):
+    log_in(visitor)
+    assert visitor.get("/auth/me").json()["username"] == "admin"
+    visitor.post("/auth/logout")
+    assert visitor.get("/auth/me").status_code == 401
+
+    log_in(visitor)
+    auth.set_password("admin", "another long password")
+    assert visitor.get("/auth/me").status_code == 401
+    assert log_in(visitor).status_code == 401
+
+    monkeypatch.setattr(auth, "SESSION_SECONDS", -1)
+    assert log_in(visitor, password="another long password").status_code == 200
+    assert visitor.get("/auth/me").status_code == 401
+
+
+def test_password_guessing_is_stopped(visitor):
+    for _ in range(auth.MAX_FAILURES):
+        assert log_in(visitor, password="wrong").status_code == 401
+    assert log_in(visitor).status_code == 429
+
+
+def test_secrets_are_stored_hashed(client, db_path):
+    token = client.headers["Authorization"].removeprefix("Bearer ")
+    with sqlite3.connect(db_path) as conn:
+        stored = str(conn.execute("SELECT * FROM users").fetchall()
+                     + conn.execute("SELECT * FROM sessions").fetchall())
+    assert PASSWORD not in stored and token not in stored
+    with pytest.raises(ValueError):
+        auth.add_user("weak", "short", auth.ADMIN)
+
+
+def test_huge_images_are_refused_before_unpacking(client, monkeypatch):
+    monkeypatch.setattr(backend, "MAX_IMAGE_MEGAPIXELS", 0.05)  # the test images have 0.09
+    response = upload(client, png(), png())
+    assert response.status_code == 413
+    assert "megapixels" in response.json()["detail"]
+
+
+def test_backup_is_a_working_copy(client, db_path, tmp_path, monkeypatch):
+    import backup_db
+    monkeypatch.setattr(backup_db, "DB_PATH", db_path)
+    target = tmp_path / "copy.db"
+    monkeypatch.setattr("sys.argv", ["backup_db.py", str(target)])
+    backup_db.main()
+    with sqlite3.connect(target) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM mining_sites").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+
+
+def test_one_setting_moves_all_stored_files(tmp_path):
+    import os
+    import subprocess
+    import sys
+    code = (
+        "import backend, database, ml.satellite_api as s, reports.report_generator as r;"
+        "print(database.DB_PATH, backend.OUTPUT_DIR, s.CACHE_DIR, r.REPORT_DIR, sep='|')"
+    )
+    env = {**os.environ, "MINEWATCH_DATA_DIR": str(tmp_path)}
+    env.pop("MINEWATCH_DB_PATH", None)
+    output = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                            text=True, check=True).stdout.strip().splitlines()[-1]
+    for path in output.split("|"):
+        assert path.startswith(str(tmp_path)), path
+
+
+def test_deleted_starter_sites_stay_deleted(client):
+    first = client.get("/sites").json()[0]["id"]
+    assert client.delete(f"/sites/{first}").status_code == 200
+    database.initialize_database()  # what every restart does
+    assert first not in [site["id"] for site in client.get("/sites").json()]
+
+
+def test_result_images_are_kept_in_the_database(client, tmp_path):
+    analysis = upload(client, png(), png()).json()
+    for url in analysis["results"].values():
+        assert client.get(url).status_code == 200
+    # Nothing left on disk that a restart on a free host would wipe.
+    assert not list(tmp_path.glob("*_mask.png")) and not list(tmp_path.glob("*_overlay.*"))
+    assert client.get("/outputs/missing.png").status_code == 404
+    assert client.get("/outputs/..%2Ftest.db").status_code == 404
+
+
+def test_deleting_a_site_keeps_its_analyses(client):
+    site_id = client.post("/sites", json=SITE).json()["site_id"]
+    response = client.post("/analyze", data={"site_id": site_id}, files={
+        "before_image": ("b.png", png(), "image/png"), "after_image": ("a.png", png(), "image/png"),
+    })
+    client.delete(f"/sites/{site_id}")
+    analysis = client.get(f"/analyses/{response.json()['analysis_id']}").json()
+    assert analysis["site_id"] is None

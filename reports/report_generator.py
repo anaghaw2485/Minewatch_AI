@@ -20,9 +20,9 @@ from reportlab.platypus import (
 # CONFIGURATION
 # ==========================================
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from storage import OUTPUTS_DIR
 
-REPORT_DIR = BASE_DIR / "outputs" / "reports"
+REPORT_DIR = OUTPUTS_DIR / "reports"
 
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
 

@@ -55,3 +55,6 @@ data/
 # Temporary files
 run
 runcomd
+
+# Database copies made by backup_db.py
+backups/

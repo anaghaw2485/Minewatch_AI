@@ -1,26 +1,32 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 from io import BytesIO
 from datetime import date
 from time import perf_counter
 import sqlite3
 import json
+import re
 import math
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi import Depends, FastAPI, UploadFile, File, HTTPException, Form, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
 
 from ml.inference import load_model_if_available, predict_change
 from ml.satellite_api import fetch_satellite_image_with_scl
 from ml.change_detection import analyze_satellite_pair
 
+import auth
+from storage import OUTPUTS_DIR
 from database import (
     initialize_database,
     save_analysis,
@@ -34,7 +40,9 @@ from database import (
     delete_site,
     get_alerts,
     update_alert_status,
-    DB_PATH,
+    get_connection,
+    save_file,
+    get_file,
 )
 from reports.report_generator import generate_analysis_report
 
@@ -42,19 +50,56 @@ from reports.report_generator import generate_analysis_report
 # ============================================================
 # CONFIGURATION
 # ============================================================
-BASE_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = BASE_DIR / "outputs" / "api_results"
-ENVIRONMENTAL_DIR = BASE_DIR / "outputs" / "change_detection"
+OUTPUT_DIR = OUTPUTS_DIR / "api_results"
+ENVIRONMENTAL_DIR = OUTPUTS_DIR / "change_detection"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 ENVIRONMENTAL_DIR.mkdir(parents=True, exist_ok=True)
 DEVICE_INFO = "CPU"
 
+# Browser origins allowed to call this API (comma separated).
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "MINEWATCH_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
+MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
+# A small file can still unpack into a huge image, so limit pixels too.
+MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_IMAGE_MEGAPIXELS", "25"))
 
-def db_connect():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+
+db_connect = get_connection
+
+# Result images are kept in the database, at most this many pixels on the long
+# side, so they survive on hosts that wipe their disk at every restart.
+STORED_IMAGE_SIDE = int(os.getenv("MINEWATCH_STORED_IMAGE_SIDE", "2048"))
+FILE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def store_image(name, image, kind):
+    """Save a PIL image in the database. kind is "PNG" or "JPEG"."""
+    image = image.copy()
+    image.thumbnail((STORED_IMAGE_SIDE, STORED_IMAGE_SIDE))
+    buffer = BytesIO()
+    if kind == "JPEG":
+        image.convert("RGB").save(buffer, "JPEG", quality=85)
+    else:
+        image.save(buffer, "PNG", optimize=True)
+    save_file(name, buffer.getvalue(), f"image/{kind.lower()}")
+
+
+def stored_file_response(name, folder):
+    stored = get_file(name) if FILE_NAME.match(name) else None
+    if stored is None:
+        # Results saved before images moved into the database are on disk.
+        old = folder / name
+        if FILE_NAME.match(name) and old.is_file():
+            return FileResponse(old)
+        raise HTTPException(status_code=404, detail="File not found.")
+    data, content_type = stored
+    return Response(data, media_type=content_type,
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 def initialize_environmental_storage():
@@ -83,13 +128,18 @@ def initialize_environmental_storage():
             )
         """)
 
-
-def save_site_coordinates(site_id, latitude, longitude):
-    with db_connect() as conn:
-        conn.execute(
-            "UPDATE mining_sites SET latitude = ?, longitude = ? WHERE id = ?",
-            (latitude, longitude, site_id),
-        )
+        # database.py may already have created this table with an older set of
+        # columns. Add the missing ones so full results are stored and readable.
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(environmental_analyses)").fetchall()
+        }
+        for name in (
+            "analysis_id", "before_start", "before_end",
+            "after_start", "after_end", "result_json",
+        ):
+            if name not in existing:
+                conn.execute(f"ALTER TABLE environmental_analyses ADD COLUMN {name} TEXT")
 
 
 def save_environmental_record(site_id, dates, result):
@@ -155,7 +205,8 @@ def get_environmental_records(site_id=None):
     records = []
     for row in rows:
         item = dict(row)
-        result = json.loads(item.pop("result_json"))
+        # Rows saved before result_json existed have no stored details.
+        result = json.loads(item.pop("result_json") or "{}")
         item.update(result)
         records.append(item)
     return records
@@ -172,7 +223,7 @@ def get_environmental_record(record_id):
     if not row:
         return None
     item = dict(row)
-    result = json.loads(item.pop("result_json"))
+    result = json.loads(item.pop("result_json") or "{}")
     item.update(result)
     return item
 
@@ -180,6 +231,11 @@ def get_environmental_record(record_id):
 # ============================================================
 # REQUEST MODELS
 # ============================================================
+class LoginRequest(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=auth.MAX_PASSWORD_LENGTH)
+
+
 class SiteCreate(BaseModel):
     site_code: str
     site_name: str
@@ -217,22 +273,47 @@ app = FastAPI(
     title="MineWatch AI API",
     description="AI-Powered Satellite-Based Mining Monitoring System",
     version="4.0.0",
+    # Adds the "Authorize" button to /docs. Access is enforced by require_login.
+    dependencies=[Depends(HTTPBearer(auto_error=False))],
 )
 
+# Everything else, including the image folders, needs a login.
+PUBLIC_PATHS = {"/", "/health", "/auth/login", "/docs", "/openapi.json"}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    if request.url.path in PUBLIC_PATHS:
+        return await call_next(request)
+
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    user = None
+    if scheme.lower() == "bearer" and token:
+        user = await run_in_threadpool(auth.user_for_token, token)
+    if user is None:
+        return JSONResponse({"detail": "Please log in."}, status_code=401)
+
+    read_only = request.method in ("GET", "HEAD") or request.url.path == "/auth/logout"
+    if user["role"] != auth.ADMIN and not read_only:
+        return JSONResponse(
+            {"detail": "Your account can view data but not change it."}, status_code=403
+        )
+
+    request.state.user = user
+    request.state.token = token
+    return await call_next(request)
+
+
+# Added after require_login so that it runs first: browsers then get CORS headers
+# on 401 responses, and preflight requests need no login.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-app.mount("/outputs", StaticFiles(directory=str(OUTPUT_DIR)), name="outputs")
-app.mount(
-    "/environmental-assets",
-    StaticFiles(directory=str(ENVIRONMENTAL_DIR)),
-    name="environmental-assets",
-)
 
 model = None
 
@@ -245,6 +326,8 @@ def initialize_application():
     print("================================")
     initialize_database()
     initialize_environmental_storage()
+    auth.initialize_auth()
+    auth.create_first_admin()
     print("Database initialized successfully!")
     model = load_model_if_available()
     if model is None:
@@ -269,6 +352,45 @@ def home():
 @app.get("/health")
 def health():
     return {"status": "healthy", "model_loaded": model is not None, "device": DEVICE_INFO}
+
+
+# ============================================================
+# LOGIN
+# ============================================================
+@app.post("/auth/login")
+def log_in(data: LoginRequest, request: Request):
+    address = request.client.host if request.client else ""
+    try:
+        result = auth.login(data.username, data.password, address)
+    except auth.TooManyAttempts:
+        raise HTTPException(
+            status_code=429, detail="Too many failed logins. Try again in 15 minutes."
+        )
+    if result is None:
+        raise HTTPException(status_code=401, detail="Wrong username or password.")
+    token, user = result
+    return {"token": token, "user": user}
+
+
+@app.get("/auth/me")
+def current_user(request: Request):
+    return request.state.user
+
+
+@app.post("/auth/logout")
+def log_out(request: Request):
+    auth.logout(request.state.token)
+    return {"status": "success"}
+
+
+@app.get("/outputs/{name}")
+def analysis_image(name: str):
+    return stored_file_response(name, OUTPUT_DIR)
+
+
+@app.get("/environmental-assets/{name}")
+def environmental_image(name: str):
+    return stored_file_response(name, ENVIRONMENTAL_DIR)
 
 
 @app.get("/dashboard/stats")
@@ -299,8 +421,10 @@ def create_mining_site(data: SiteCreate):
     if not (-90 <= data.latitude <= 90 and -180 <= data.longitude <= 180):
         raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
     try:
-        site_id = add_site(data.site_code, data.site_name, data.location, data.description)
-        save_site_coordinates(site_id, data.latitude, data.longitude)
+        site_id = add_site(
+            data.site_code, data.site_name, data.location, data.description,
+            data.latitude, data.longitude,
+        )
         return {"status": "success", "message": "Mining site created successfully.", "site_id": site_id}
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Site code already exists.")
@@ -316,8 +440,10 @@ def edit_mining_site(site_id: int, data: SiteUpdate):
         raise HTTPException(status_code=400, detail="Site name cannot be empty.")
     if not (-90 <= data.latitude <= 90 and -180 <= data.longitude <= 180):
         raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
-    updated = update_site(site_id, data.site_name, data.location, data.description)
-    save_site_coordinates(site_id, data.latitude, data.longitude)
+    updated = update_site(
+        site_id, data.site_name, data.location, data.description,
+        data.latitude, data.longitude,
+    )
     return {"status": "success", "message": "Mining site updated successfully.", "updated": updated}
 
 
@@ -412,8 +538,13 @@ def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
         result["before_end"] = data.before_end.isoformat()
         result["after_start"] = data.after_start.isoformat()
         result["after_end"] = data.after_end.isoformat()
-        result["ndvi_map"] = map_url(result.get("ndvi_map"))
-        result["ndwi_map"] = map_url(result.get("ndwi_map"))
+        for key in ("ndvi_map", "ndwi_map"):
+            path = ENVIRONMENTAL_DIR / Path(str(result.get(key) or "")).name
+            if result.get(key) and path.is_file():
+                with Image.open(path) as image:
+                    store_image(path.name, image, "PNG")
+                path.unlink()
+            result[key] = map_url(result.get(key))
 
         if not result.get("warning"):
             result["warning"] = (
@@ -436,6 +567,10 @@ def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
     except Exception as error:
         print("Environmental analysis error:", repr(error))
         raise HTTPException(status_code=500, detail=f"Environmental analysis failed: {str(error)}")
+    finally:
+        # The downloads are also kept in the satellite cache.
+        before_path.unlink(missing_ok=True)
+        after_path.unlink(missing_ok=True)
 
 
 @app.get("/environmental/analyses")
@@ -534,6 +669,12 @@ async def analyze_images(
         if site_id is not None and get_site_by_id(site_id) is None:
             raise HTTPException(status_code=400, detail="Invalid mining site ID.")
 
+        for upload in (before_image, after_image):
+            if upload.size and upload.size > MAX_UPLOAD_MB * 1024 * 1024:
+                raise HTTPException(
+                    status_code=413, detail=f"Each image must be below {MAX_UPLOAD_MB} MB."
+                )
+
         stage_started = perf_counter()
         before_bytes = await before_image.read()
         after_bytes = await after_image.read()
@@ -543,13 +684,24 @@ async def analyze_images(
             raise HTTPException(status_code=400, detail="Uploaded image is empty.")
 
         stage_started = perf_counter()
+
+        def decode(data):
+            with Image.open(BytesIO(data)) as source:
+                # The size is known before the pixels are unpacked.
+                if source.width * source.height > MAX_IMAGE_MEGAPIXELS * 1_000_000:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Each image must be below {MAX_IMAGE_MEGAPIXELS:g} megapixels.",
+                    )
+                image = source.convert("RGB")
+                image.load()
+                return image
+
         try:
-            with Image.open(BytesIO(before_bytes)) as before_source:
-                before = before_source.convert("RGB")
-                before.load()
-            with Image.open(BytesIO(after_bytes)) as after_source:
-                after = after_source.convert("RGB")
-                after.load()
+            before = decode(before_bytes)
+            after = decode(after_bytes)
+        except HTTPException:
+            raise
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid image file.")
         timings["image_decode_seconds"] = round(perf_counter() - stage_started, 3)
@@ -579,11 +731,9 @@ async def analyze_images(
 
         result_id = uuid4().hex[:12]
         mask_filename = f"{result_id}_mask.png"
-        overlay_filename = f"{result_id}_overlay.png"
-        mask_path = OUTPUT_DIR / mask_filename
-        overlay_path = OUTPUT_DIR / overlay_filename
-        mask_image.save(mask_path, compress_level=1)
-        overlay_image.save(overlay_path, compress_level=1)
+        overlay_filename = f"{result_id}_overlay.jpg"
+        store_image(mask_filename, mask_image, "PNG")
+        store_image(overlay_filename, overlay_image, "JPEG")
 
         total_pixels = int(prediction_mask.size)
         changed_count = int(np.count_nonzero(prediction_mask))
@@ -595,8 +745,9 @@ async def analyze_images(
             "site_id": site_id,
             "before_filename": before_image.filename,
             "after_filename": after_image.filename,
-            "mask_path": str(mask_path),
-            "overlay_path": str(overlay_path),
+            # Names in the stored_files table (older rows hold disk paths).
+            "mask_path": mask_filename,
+            "overlay_path": overlay_filename,
             "model_name": model_name,
             "threshold": model.decision_threshold,
             "total_pixels": total_pixels,
@@ -611,7 +762,7 @@ async def analyze_images(
         timings["database_save_seconds"] = round(perf_counter() - stage_started, 3)
 
         timings["total_seconds"] = round(perf_counter() - request_started, 3)
-        print("\\nSATELLITE CHANGE-DETECTION TIMING")
+        print("\nSATELLITE CHANGE-DETECTION TIMING")
         for stage, seconds in timings.items():
             print(f"{stage}: {seconds:.3f}s")
 
@@ -651,7 +802,16 @@ def download_analysis_report(analysis_id: int):
     if analysis is None:
         raise HTTPException(status_code=404, detail="Analysis record not found.")
     try:
-        report_path = generate_analysis_report(analysis)
+        with TemporaryDirectory() as folder:
+            # The report reads its images from files.
+            for key in ("mask_path", "overlay_path"):
+                name = Path(str(analysis.get(key) or "")).name
+                stored = get_file(name) if FILE_NAME.match(name) else None
+                if stored:
+                    path = Path(folder) / name
+                    path.write_bytes(stored[0])
+                    analysis[key] = str(path)
+            report_path = generate_analysis_report(analysis)
         return FileResponse(
             path=str(report_path),
             media_type="application/pdf",

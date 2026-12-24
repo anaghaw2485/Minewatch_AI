@@ -1,91 +1,187 @@
-# MineWatch AI — 2-day MVP
+# MineWatch AI
 
-A small web dashboard for before/after satellite-image change detection at mining sites.
-Includes a Siamese U-Net architecture, an upload-based Streamlit dashboard, synthetic demo imagery,
-and a simple image-difference baseline so the dashboard works before model training.
+Satellite monitoring for mining sites. Register a site on a map, compare two
+time periods, and review changes in land, vegetation and water.
 
-## 1. Run the dashboard (Windows / VS Code)
+## What it does
 
-Open PowerShell in this folder:
+| Page | What you get |
+| --- | --- |
+| Mining Sites, Interactive Map | Register sites by clicking on a map and see their status |
+| Satellite Analysis | Upload a before and an after image; a Siamese U-Net marks changed pixels |
+| Environmental Monitoring | Fetches real Sentinel-2 images for a site and compares vegetation (NDVI) and water (NDWI) |
+| Environmental Alerts | Opens an alert when 15% or more of an uploaded image is marked as changed |
+| Analytics, Reports | Trends across analyses and downloadable PDF reports |
+
+**Built with:** React + Vite + Tailwind, FastAPI, SQLite, ONNX Runtime,
+Copernicus Sentinel-2.
+
+## Run it on your computer
+
+You need Python 3.12 and a current Node.js LTS version. Commands are for Windows
+PowerShell, starting in the project folder.
+
+**1. Backend**
 
 ```powershell
-py -m venv .venv
+py -3.12 -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 pip install -r requirements.txt
-streamlit run app.py
+copy .env.example .env
+python manage_users.py add YOUR_NAME
+uvicorn backend:app --reload
 ```
 
-The app opens in your browser. Upload two RGB images of the same area, with matching dimensions.
-Or use `data/demo/before.png` and `data/demo/after.png`.
+`manage_users.py` asks for a password and creates your login (see [Accounts](#accounts)).
+The API runs at http://127.0.0.1:8000, with interactive docs at `/docs`.
 
-## 2. What works immediately
-
-- Upload before/after image pairs.
-- Display both images and a red change overlay.
-- Estimate changed-pixel percentage.
-- Download the change mask.
-- Includes a real shared-encoder Siamese U-Net implementation.
-
-**Important:** without `checkpoints/siamese_unet.pth`, the dashboard uses a classical RGB-difference baseline.
-It is useful for a demonstrable MVP, but it is not deep-learning inference and does not classify
-deforestation, pit expansion or tailings runoff separately.
-
-## 3. Train the Siamese U-Net
-
-Prepare labelled, aligned image triplets:
-
-```text
-data/
-  train/
-    before/
-      tile_001.png
-    after/
-      tile_001.png
-    masks/
-      tile_001.png
-```
-
-All three files must have the same filename and cover the same ground footprint. The mask is binary:
-black (0) = unchanged, white (255) = changed. Use a consistent image size; the starter training script
-resizes to 256x256.
-
-Then run:
+**2. Frontend** (in a second terminal)
 
 ```powershell
-python train.py
+cd frontend
+npm ci
+npm run dev
 ```
 
-The trained weights are saved to `checkpoints/siamese_unet.pth`; restart Streamlit to load them.
+Open http://localhost:5173.
 
-## 4. Suggested two-day execution plan
+**3. Satellite access.** Environmental Monitoring needs a free
+[Copernicus Data Space](https://dataspace.copernicus.eu/) account. Create an OAuth
+client there and put its ID and secret in `.env`. Everything else works without it.
 
-**Day 1**
-1. Set up environment and run dashboard.
-2. Test with demo images and 2–3 real image pairs.
-3. Choose one mine site and acquire same-season, cloud-free imagery for two dates.
-4. Align/crop images to exactly the same geographic extent and resolution.
+## Accounts
 
-**Day 2**
-1. Create a small manually labelled change-mask set (even 20–50 tiles is only a prototype).
-2. Train the Siamese U-Net and validate on held-out tiles.
-3. Add screenshots, limitations, and evaluation metrics to the presentation/report.
+Everything needs a login, and there is no public sign-up. An admin can change data. A
+viewer can look and download reports, but not change anything.
 
-## 5. Data and scientific caveats
+```powershell
+python manage_users.py add NAME            # admin
+python manage_users.py add NAME --viewer   # can only look
+python manage_users.py password NAME       # new password, logs the account out everywhere
+python manage_users.py remove NAME
+python manage_users.py list
+```
 
-For a credible result, use georeferenced, comparable imagery (e.g. Sentinel-2 surface reflectance).
-Match acquisition season, cloud conditions, projection, pixel size and area of interest. A 10 m Sentinel-2
-pixel is not suitable for detecting every narrow runoff channel or small feature. Cloud/shadow, seasonal
-vegetation, illumination and registration errors can look like change.
+A login lasts 7 days. After 10 wrong passwords in a row, that name has to wait 15 minutes.
+Back up the database at any time with `python backup_db.py`, even while the app runs.
 
-The included baseline only flags pixel differences. A binary change mask does not tell you whether a
-change is deforestation, excavation or tailings runoff. That requires labelled examples and a separate
-classifier / expert review. Do not present demo outputs as verified environmental damage.
+On a host where you cannot run commands, set `MINEWATCH_ADMIN_USERNAME` and
+`MINEWATCH_ADMIN_PASSWORD`. They create the first admin when there are no accounts yet,
+and are ignored after that. Always serve a deployed site over HTTPS.
 
-## 6. Next improvements
+## Tests
 
-- Add geospatial reprojection and co-registration (Rasterio / GDAL).
-- Use Sentinel-2 bands (B2/B3/B4/B8) and cloud masks.
-- Train with a public change-detection dataset plus carefully labelled mining-site samples.
-- Add class labels: vegetation loss, excavation expansion, water/tailings change.
-- Report precision, recall, F1 and IoU on a held-out test set.
+```powershell
+pip install -r requirements-dev.txt
+pytest
+```
+
+## Settings
+
+`.env.example` lists the backend settings and `frontend/.env.example` the
+frontend's. Everything the app saves (the database, result images, reports and
+the satellite download cache) goes into `MINEWATCH_DATA_DIR`, which defaults to
+the project folder. With Turso settings, the data lives in Turso instead.
+
+## Deploying for free (Render and Turso)
+
+The website and the API run on [Render](https://render.com)'s free plan, set up by
+[`render.yaml`](render.yaml). Free Render services lose their disk at every
+restart, so everything that must last (accounts, sites, results and result
+images) is kept in a free [Turso](https://turso.tech) database instead.
+
+What the free plans mean:
+
+- The API sleeps after 15 minutes without visitors. The next visit waits about a
+  minute while it wakes up.
+- Turso's free plan allows about 5 GB and 10 million row writes a month, far more
+  than this app needs. Result images are stored at most 2048 pixels wide to save
+  space.
+- Turso can restore the database to any moment in the last day. For longer
+  safety, keep your own copies (see below).
+
+**1. Create the database.** Sign up at Turso and create a database, in the region
+closest to Render's Singapore (for example Mumbai or Singapore). On the database's
+page, choose **Connect** and copy its URL (it starts with `libsql://`) and a new
+auth token. Put both in your `.env`:
+
+```
+TURSO_DATABASE_URL=libsql://...
+TURSO_AUTH_TOKEN=...
+```
+
+Then check that it works:
+
+```powershell
+python check_turso.py
+```
+
+**2. Deploy.** Push the branch to GitHub. In Render, choose **New > Blueprint**,
+connect the repository and pick the branch. Render asks for six values: the Turso
+URL and token, an admin username and a password of at least 10 characters, and
+your Copernicus client ID and secret (leave those two empty if you will not use
+Environmental Monitoring). Wait for both services to deploy, then open the
+website and log in.
+
+`render.yaml` assumes the addresses `https://minewatch-api.onrender.com` and
+`https://minewatch-web.onrender.com`. If Render gives either service a different
+address (shown at the top of its page), update `MINEWATCH_ALLOWED_ORIGINS` on the
+API or `VITE_API_URL` on the website, then redeploy that service.
+
+**Keeping your own copy.** With the Turso settings in your `.env`, run
+`python backup_db.py` on your computer. It downloads the whole database into
+`backups/` and keeps the newest 14. Keep `.env` private: the token gives full
+access to the data.
+
+**Accounts.** After the first start, the admin username and password settings do
+nothing, because an account exists. To manage accounts, run `python
+manage_users.py` on your computer with the Turso settings in `.env`.
+
+**Running locally against Turso.** With the Turso settings in `.env`, the app on
+your computer uses the hosted data too. Remove them to go back to a local
+`minewatch.db`.
+
+## The AI model and its limits
+
+The model is a Siamese U-Net trained on the MineNetCD dataset (102 mining
+locations). The locations are split so the model is never tested on a place it
+learned from: 76 for training, 10 for choosing the decision threshold and 16 for
+the final test (the list is in `ml/split.json`). The test runs on whole images,
+tile by tile, as the app does. Results on the 16 test locations, threshold 0.83:
+
+| | Precision | Recall | Dice (F1) | IoU |
+| --- | --- | --- | --- | --- |
+| This model, all test pixels | 32% | 58% | 0.41 | 0.26 |
+| Previous model, all test pixels | 26% | 24% | 0.25 | 0.14 |
+| This model, India_06 only | 34% | 54% | 0.42 | 0.26 |
+| Previous model, India_06 only | 23% | 52% | 0.32 | 0.19 |
+
+The average Dice per location is 0.52 (the previous model: 0.21). Results vary a
+lot by place: Dice is 0.7 to 0.8 at America1, Congo3 and South Africa14, but
+below 0.2 at Ukraine_02 and Russia_03. Overall about two in three pixels it marks
+as changed are false alarms. Treat its output as a prompt for human review, not
+as a measurement. NDVI and NDWI differences are also indicators: seasons, clouds
+and farming affect them, and they do not prove environmental damage.
+
+On one CPU thread a 2048 x 2048 image takes about 40 seconds on a laptop, so the
+Render setup limits uploads to 4 megapixels (`MINEWATCH_MAX_IMAGE_MEGAPIXELS`).
+
+## Retraining
+
+Training needs an NVIDIA GPU. Install `requirements-ml.txt`, then the CUDA build
+of PyTorch:
+
+```powershell
+pip install torch==2.15.0+cu132 --index-url https://download.pytorch.org/whl/cu132
+```
+
+Put the MineNetCD images in `data/MCD/<location>/` as `im1.jpg`, `im2.jpg` and
+`ref.png`. Then run, in order:
+
+```powershell
+python ml/preprocess.py           # split by location, cut tiles into data/patches
+python ml/train.py                # 20 rounds; resumes if stopped, --fresh starts over
+python ml/evaluate.py --calibrate # choose the threshold on the validation locations
+python ml/evaluate.py             # final test, saved to checkpoints/test_results.json
+python ml/export_onnx.py          # writes checkpoints/minewatch_siamese.onnx for the app
+```

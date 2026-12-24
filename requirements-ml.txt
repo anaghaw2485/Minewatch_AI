@@ -1,0 +1,6 @@
+# Training, evaluation, ONNX export and the old Streamlit demo (app.py).
+-r requirements.txt
+torch==2.15.0
+onnx
+opencv-python==5.0.0.93
+streamlit==1.67.0

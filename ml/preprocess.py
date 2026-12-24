@@ -1,167 +1,123 @@
+"""Prepare MineNetCD for training.
+
+Expects data/MCD/<location>/im1.jpg, im2.jpg and ref.png. Splits the locations
+into train, validation and test (saved in ml/split.json, so every run uses the
+same split), then saves sampled 256 x 256 tiles of the training and validation
+locations to data/patches. Test locations are not tiled here: evaluate.py reads
+their whole images, the way the app would.
+
+    python ml/preprocess.py
+"""
+import json
+import random
+import shutil
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
 from PIL import Image
 
+Image.MAX_IMAGE_PIXELS = None  # the images are large, and from a trusted dataset
 
-# =====================================
-# CONFIGURATION
-# =====================================
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "data" / "MCD"
+OUTPUT = ROOT / "data" / "patches"
+SPLIT_FILE = Path(__file__).resolve().parent / "split.json"
 
-BASE_DIR = Path(__file__).resolve().parent
-SOURCE_ROOT = BASE_DIR / "data" / "MineNetCD" / "MCD"
-OUTPUT_ROOT = BASE_DIR / "data" / "processed"
+PATCH = 256
+SEED = 7
+TEST_COUNT = 16
+VALIDATION_COUNT = 10
+# The first model learned from India_03 and was tested on India_06. Keeping
+# both where they were makes the two models' test results comparable.
+ALWAYS_TEST = ["India_06"]
+ALWAYS_TRAIN = ["India_03"]
 
-PATCH_SIZE = 256
-LOCATIONS = ["India_03", "India_06"]
-
-# Faster PNG compression. Files remain standard PNGs and keep the same names.
-PNG_COMPRESS_LEVEL = 1
-
-# Set True to reuse a complete existing patch set instead of regenerating it.
-SKIP_COMPLETE_LOCATIONS = True
-
-
-# =====================================
-# PREPROCESSING
-# =====================================
-
-def _expected_patch_count(width, height):
-    columns = width // PATCH_SIZE
-    rows = height // PATCH_SIZE
-    return rows * columns
+TRAIN_SHARE = 0.4             # tiles sampled, as a share of the tiles that fit
+TRAIN_MIN, TRAIN_MAX = 40, 600
+VALIDATION_PER_LOCATION = 60  # sampled evenly, so they reflect real conditions
 
 
-def _patch_set_is_complete(output_dir, expected_count):
-    """Check that all expected before/after/mask patches already exist."""
-    if expected_count <= 0:
-        return False
-
-    for folder in ("before", "after", "masks"):
-        folder_path = output_dir / folder
-        if not folder_path.is_dir():
-            return False
-
-        for index in range(expected_count):
-            patch_path = folder_path / f"patch_{index:04d}.png"
-            if not patch_path.is_file():
-                return False
-
-    return True
-
-
-def process_location(location):
-    started = perf_counter()
-
-    source_dir = SOURCE_ROOT / location
-    output_dir = OUTPUT_ROOT / location
-
-    before_path = source_dir / "im1.jpg"
-    after_path = source_dir / "im2.jpg"
-    mask_path = source_dir / "ref.png"
-
-    for path in (before_path, after_path, mask_path):
-        if not path.is_file():
-            raise FileNotFoundError(f"Required dataset file not found: {path}")
-
-    for folder in ("before", "after", "masks"):
-        (output_dir / folder).mkdir(parents=True, exist_ok=True)
-
-    # Load each source image once, then work with NumPy views for each patch.
-    with Image.open(before_path) as image:
-        before_array = np.asarray(image.convert("RGB"))
-
-    with Image.open(after_path) as image:
-        after_array = np.asarray(image.convert("RGB"))
-
-    with Image.open(mask_path) as image:
-        mask_array = np.asarray(image.convert("L"))
-
-    if (
-        before_array.shape[:2] != after_array.shape[:2]
-        or before_array.shape[:2] != mask_array.shape[:2]
-    ):
-        raise ValueError(
-            f"Dimension mismatch in {location}: "
-            f"before={before_array.shape}, after={after_array.shape}, "
-            f"mask={mask_array.shape}"
-        )
-
-    height, width = before_array.shape[:2]
-    rows = height // PATCH_SIZE
-    columns = width // PATCH_SIZE
-    total_patches = rows * columns
-
-    if SKIP_COMPLETE_LOCATIONS and _patch_set_is_complete(
-        output_dir, total_patches
-    ):
-        print(
-            f"{location}: existing {total_patches} patch sets are complete; "
-            "skipping preprocessing."
-        )
-        return total_patches
-
-    count = 0
-
-    for row in range(rows):
-        y = row * PATCH_SIZE
-        y2 = y + PATCH_SIZE
-
-        for column in range(columns):
-            x = column * PATCH_SIZE
-            x2 = x + PATCH_SIZE
-
-            # NumPy slicing creates lightweight views; only the patch being
-            # written is converted into a PIL image.
-            before_patch = Image.fromarray(before_array[y:y2, x:x2])
-            after_patch = Image.fromarray(after_array[y:y2, x:x2])
-            mask_patch = Image.fromarray(mask_array[y:y2, x:x2])
-
-            name = f"patch_{count:04d}.png"
-
-            before_patch.save(
-                output_dir / "before" / name,
-                format="PNG",
-                compress_level=PNG_COMPRESS_LEVEL,
-            )
-            after_patch.save(
-                output_dir / "after" / name,
-                format="PNG",
-                compress_level=PNG_COMPRESS_LEVEL,
-            )
-            mask_patch.save(
-                output_dir / "masks" / name,
-                format="PNG",
-                compress_level=PNG_COMPRESS_LEVEL,
-            )
-
-            count += 1
-
-        if row % 10 == 0 or row == rows - 1:
-            print(f"{location}: processed {count}/{total_patches} patches")
-
-    elapsed = perf_counter() - started
-    print(
-        f"{location}: {count} patches generated in {elapsed:.2f}s "
-        f"(PNG compression level {PNG_COMPRESS_LEVEL})."
+def locations():
+    return sorted(
+        p.name for p in SOURCE.iterdir()
+        if (p / "im1.jpg").is_file() and (p / "im2.jpg").is_file() and (p / "ref.png").is_file()
     )
 
+
+def load_split():
+    if SPLIT_FILE.exists():
+        return json.loads(SPLIT_FILE.read_text(encoding="utf-8"))
+    names = locations()
+    rest = [n for n in names if n not in ALWAYS_TEST + ALWAYS_TRAIN]
+    random.Random(SEED).shuffle(rest)
+    test_count = TEST_COUNT - len(ALWAYS_TEST)
+    split = {
+        "test": sorted(ALWAYS_TEST + rest[:test_count]),
+        "validation": sorted(rest[test_count:test_count + VALIDATION_COUNT]),
+        "train": sorted(ALWAYS_TRAIN + rest[test_count + VALIDATION_COUNT:]),
+    }
+    SPLIT_FILE.write_text(json.dumps(split, indent=2) + "\n", encoding="utf-8")
+    return split
+
+
+def load_location(name):
+    folder = SOURCE / name
+    with Image.open(folder / "im1.jpg") as image:
+        before = np.asarray(image.convert("RGB"))
+    with Image.open(folder / "im2.jpg") as image:
+        after = np.asarray(image.convert("RGB"))
+    with Image.open(folder / "ref.png") as image:
+        mask = np.asarray(image.convert("L")) > 127
+    if before.shape != after.shape or before.shape[:2] != mask.shape:
+        raise ValueError(f"{name}: image sizes differ")
+    return before, after, mask
+
+
+def sample_corners(mask, count, rng, changed_share):
+    """Random tile corners; changed_share of them centred on a changed pixel."""
+    height, width = mask.shape
+    changed = np.flatnonzero(mask[::8, ::8])
+    corners = []
+    for i in range(count):
+        if changed.size and i < count * changed_share:
+            y, x = np.unravel_index(rng.choice(changed), mask[::8, ::8].shape)
+            y, x = y * 8 - PATCH // 2, x * 8 - PATCH // 2
+        else:
+            y, x = rng.integers(0, height - PATCH + 1), rng.integers(0, width - PATCH + 1)
+        corners.append((int(np.clip(y, 0, height - PATCH)), int(np.clip(x, 0, width - PATCH))))
+    return corners
+
+
+def save_tiles(name, split_name, count, changed_share, rng):
+    before, after, mask = load_location(name)
+    folder = OUTPUT / split_name / name
+    folder.mkdir(parents=True)
+    for i, (y, x) in enumerate(sample_corners(mask, count, rng, changed_share)):
+        window = np.s_[y:y + PATCH, x:x + PATCH]
+        Image.fromarray(before[window]).save(folder / f"{i:04d}_before.jpg", quality=95)
+        Image.fromarray(after[window]).save(folder / f"{i:04d}_after.jpg", quality=95)
+        Image.fromarray(mask[window].astype(np.uint8) * 255).save(folder / f"{i:04d}_mask.png")
     return count
 
 
 def main():
-    overall_started = perf_counter()
-    total = 0
-
-    for location in LOCATIONS:
-        total += process_location(location)
-
-    elapsed = perf_counter() - overall_started
-    print(
-        f"\nPreprocessing finished. Total patch sets: {total}. "
-        f"Time: {elapsed:.2f}s"
-    )
+    split = load_split()
+    print({k: len(v) for k, v in split.items()}, "locations")
+    if OUTPUT.exists():
+        shutil.rmtree(OUTPUT)
+    rng = np.random.default_rng(SEED)
+    for split_name in ("train", "validation"):
+        total = 0
+        for name in split[split_name]:
+            if split_name == "train":
+                with Image.open(SOURCE / name / "im1.jpg") as image:
+                    fits = (image.width // PATCH) * (image.height // PATCH)
+                count = int(np.clip(fits * TRAIN_SHARE, TRAIN_MIN, TRAIN_MAX))
+                total += save_tiles(name, split_name, count, 0.5, rng)
+            else:
+                total += save_tiles(name, split_name, VALIDATION_PER_LOCATION, 0, rng)
+            print(f"{split_name}: {name} done ({total} tiles so far)", flush=True)
+    print("Saved to", OUTPUT)
 
 
 if __name__ == "__main__":
