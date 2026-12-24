@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { requestFile } from "./api";
+import { requestFile } from "../api";
 
 // An <img> cannot send the login, so fetch the picture and show it from memory.
-export default function ApiImage({ url, alt, className }) {
+export default function ApiImage({ url, alt, className = "" }) {
   const [loaded, setLoaded] = useState({});
 
   useEffect(() => {
