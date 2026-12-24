@@ -1,121 +1,73 @@
-from pathlib import Path
+"""Convert checkpoints/best_model.pth into the file the server loads,
+checkpoints/minewatch_siamese.onnx, and check that both give the same answers.
+
+    python ml/export_onnx.py
+"""
 import sys
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from pathlib import Path
+
+import numpy as np
 import onnx
+import onnxruntime as ort
+import torch
+import torch.nn.functional as F
 
 ML_DIR = Path(__file__).resolve().parent
-ROOT = ML_DIR.parent
-
 sys.path.insert(0, str(ML_DIR))
+from model import SiameseUNet  # noqa: E402
 
-from model import SiameseUNet
-
-
+ROOT = ML_DIR.parent
 CHECKPOINT = ROOT / "checkpoints" / "best_model.pth"
-OUTPUT = ROOT / "checkpoints" / "minewatch_siamese_batch.onnx"
-
-BATCH_SIZE = 4
+OUTPUT = ROOT / "checkpoints" / "minewatch_siamese.onnx"
 
 
-class ONNXCompatibleSiamese(nn.Module):
+class ExportWrapper(torch.nn.Module):
+    """The same network, with both images going through the encoder together."""
 
-    def __init__(self, original_model):
+    def __init__(self, model):
         super().__init__()
-        self.encoder = original_model.encoder
-        self.decoders = original_model.decoders
-        self.head = original_model.head
+        self.model = model
 
     def forward(self, before, after):
-
-        batch_size = before.shape[0]
-
-        combined = torch.cat((before, after), dim=0)
-
-        features = self.encoder(combined)
-
-        before_features = []
-        after_features = []
-
-        for feature in features:
-            before_features.append(feature[:batch_size])
-            after_features.append(feature[batch_size:])
-
-        x = torch.abs(
-            before_features[-1] - after_features[-1]
-        )
-
-        for i, decoder in enumerate(self.decoders):
-
-            skip1 = before_features[-2 - i]
-            skip2 = after_features[-2 - i]
-
-            x = F.interpolate(
-                x,
-                size=skip1.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
-            )
-
-            x = torch.cat((x, skip1, skip2), dim=1)
-
-            x = decoder(x)
-
-        return self.head(x)
+        count = before.shape[0]
+        features = self.model.encoder(torch.cat((before, after), dim=0))
+        first = [f[:count] for f in features]
+        second = [f[count:] for f in features]
+        x = torch.abs(first[-1] - second[-1])
+        for i, decoder in enumerate(self.model.decoders):
+            skip1, skip2 = first[-2 - i], second[-2 - i]
+            x = F.interpolate(x, size=skip1.shape[-2:], mode="bilinear", align_corners=False)
+            x = decoder(torch.cat((x, skip1, skip2), dim=1))
+        return self.model.head(x)
 
 
 def main():
-
-    device = torch.device("cpu")
-
-    original_model = SiameseUNet(
-        widths=(16, 32, 64, 128)
-    )
-
-    checkpoint = torch.load(
-        CHECKPOINT,
-        map_location=device,
-        weights_only=True
-    )
-
-    state = (
-        checkpoint["model_state_dict"]
-        if "model_state_dict" in checkpoint
-        else checkpoint
-    )
-
-    original_model.load_state_dict(state)
-    original_model.eval()
-
-    model = ONNXCompatibleSiamese(original_model)
+    checkpoint = torch.load(CHECKPOINT, map_location="cpu", weights_only=True)
+    model = SiameseUNet(widths=tuple(checkpoint.get("widths", (16, 32, 64, 128))))
+    model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
+    wrapper = ExportWrapper(model).eval()
 
-    before = torch.randn(
-        BATCH_SIZE, 3, 256, 256
-    )
-
-    after = torch.randn(
-        BATCH_SIZE, 3, 256, 256
-    )
-
+    example = (torch.rand(2, 3, 256, 256), torch.rand(2, 3, 256, 256))
     with torch.inference_mode():
-
         torch.onnx.export(
-            model,
-            (before, after),
-            str(OUTPUT),
-            input_names=["before", "after"],
-            output_names=["change_mask"],
-            opset_version=17,
-            dynamo=False,
+            wrapper, example, str(OUTPUT),
+            input_names=["before", "after"], output_names=["change_mask"],
+            dynamic_axes={name: {0: "tiles"} for name in ("before", "after", "change_mask")},
+            opset_version=17, dynamo=False,
         )
-
     onnx.checker.check_model(str(OUTPUT))
 
-    print("Batch-compatible ONNX export successful!")
-    print("Fixed batch size:", BATCH_SIZE)
-    print("Saved:", OUTPUT)
+    # Compare on a different number of tiles than the export used.
+    before, after = torch.rand(3, 3, 256, 256), torch.rand(3, 3, 256, 256)
+    with torch.inference_mode():
+        expected = model(before, after).numpy()
+    session = ort.InferenceSession(str(OUTPUT), providers=["CPUExecutionProvider"])
+    actual = session.run(None, {"before": before.numpy(), "after": after.numpy()})[0]
+    difference = float(np.abs(actual - expected).max())
+    print(f"Saved {OUTPUT}. Largest difference from PyTorch: {difference:.2e}")
+    if difference > 1e-3:
+        raise SystemExit("The exported model does not match. Do not use it.")
 
 
 if __name__ == "__main__":

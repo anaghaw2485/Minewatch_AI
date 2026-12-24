@@ -36,6 +36,9 @@ services:
       # The free plan has a fraction of a CPU.
       - key: MINEWATCH_ORT_THREADS
         value: "1"
+      # Keeps one analysis to a few minutes and inside the 512 MB of memory.
+      - key: MINEWATCH_MAX_IMAGE_MEGAPIXELS
+        value: "4"
 
   - type: web
     name: minewatch-web

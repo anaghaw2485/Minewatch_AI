@@ -143,33 +143,45 @@ your computer uses the hosted data too. Remove them to go back to a local
 
 ## The AI model and its limits
 
-The model was trained on one location (India_03, from the MineNetCD dataset) and
-tested on a different one (India_06). Results on the test location:
+The model is a Siamese U-Net trained on the MineNetCD dataset (102 mining
+locations). The locations are split so the model is never tested on a place it
+learned from: 76 for training, 10 for choosing the decision threshold and 16 for
+the final test (the list is in `ml/split.json`). The test runs on whole images,
+tile by tile, as the app does. Results on the 16 test locations, threshold 0.83:
 
-| Precision | Recall | Dice (F1) | IoU |
-| --- | --- | --- | --- |
-| 23% | 52% | 0.32 | 0.19 |
+| | Precision | Recall | Dice (F1) | IoU |
+| --- | --- | --- | --- | --- |
+| This model, all test pixels | 32% | 58% | 0.41 | 0.26 |
+| Previous model, all test pixels | 26% | 24% | 0.25 | 0.14 |
+| This model, India_06 only | 34% | 54% | 0.42 | 0.26 |
+| Previous model, India_06 only | 23% | 52% | 0.32 | 0.19 |
 
-About three in four pixels it marks as changed are false alarms. Treat its output
-as a prompt for human review, not as a measurement. NDVI and NDWI differences are
-also indicators: seasons, clouds and farming affect them, and they do not prove
-environmental damage.
+The average Dice per location is 0.52 (the previous model: 0.21). Results vary a
+lot by place: Dice is 0.7 to 0.8 at America1, Congo3 and South Africa14, but
+below 0.2 at Ukraine_02 and Russia_03. Overall about two in three pixels it marks
+as changed are false alarms. Treat its output as a prompt for human review, not
+as a measurement. NDVI and NDWI differences are also indicators: seasons, clouds
+and farming affect them, and they do not prove environmental damage.
+
+On one CPU thread a 2048 x 2048 image takes about 40 seconds on a laptop, so the
+Render setup limits uploads to 4 megapixels (`MINEWATCH_MAX_IMAGE_MEGAPIXELS`).
 
 ## Retraining
 
-Install `requirements-ml.txt` and put the MineNetCD images in
-`data/MineNetCD/MCD/<location>/` as `im1.jpg`, `im2.jpg` and `ref.png`. Then run,
-in order:
+Training needs an NVIDIA GPU. Install `requirements-ml.txt`, then the CUDA build
+of PyTorch:
 
 ```powershell
-python ml/preprocess.py
-python ml/train.py
-python ml/calibrate_threshold.py
-python ml/evaluate.py
-python ml/export_onnx.py
+pip install torch==2.15.0+cu132 --index-url https://download.pytorch.org/whl/cu132
 ```
 
-The server loads `checkpoints/minewatch_siamese.onnx`, which takes one image tile at
-a time. As written, the export script saves a four-tile version under another name.
-To put a new model into the app, set `BATCH_SIZE = 1` and that file name in
-`ml/export_onnx.py` before running it.
+Put the MineNetCD images in `data/MCD/<location>/` as `im1.jpg`, `im2.jpg` and
+`ref.png`. Then run, in order:
+
+```powershell
+python ml/preprocess.py           # split by location, cut tiles into data/patches
+python ml/train.py                # 20 rounds; resumes if stopped, --fresh starts over
+python ml/evaluate.py --calibrate # choose the threshold on the validation locations
+python ml/evaluate.py             # final test, saved to checkpoints/test_results.json
+python ml/export_onnx.py          # writes checkpoints/minewatch_siamese.onnx for the app
+```
