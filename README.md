@@ -164,7 +164,8 @@ as a measurement. NDVI and NDWI differences are also indicators: seasons, clouds
 and farming affect them, and they do not prove environmental damage.
 
 On one CPU thread a 2048 x 2048 image takes about 40 seconds on a laptop, so the
-Render setup limits uploads to 4 megapixels (`MINEWATCH_MAX_IMAGE_MEGAPIXELS`).
+Render setup shrinks bigger uploads to 4 megapixels before analysis
+(`MINEWATCH_ANALYSIS_MEGAPIXELS`). Uploads above 25 megapixels are refused.
 
 ## Retraining
 

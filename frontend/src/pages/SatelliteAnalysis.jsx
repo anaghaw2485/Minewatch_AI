@@ -122,6 +122,12 @@ export default function SatelliteAnalysis({ data, refresh }) {
       {result && (
         <div className="space-y-6">
           <p className="text-emerald-400 font-semibold flex gap-2 items-center"><CheckCircle size={20} /> Analysis complete</p>
+          {result.resized && (
+            <p className="text-sm text-slate-400 -mt-3">
+              The images were {result.original_dimensions.width} × {result.original_dimensions.height} pixels and
+              were analysed at {result.image_dimensions.width} × {result.image_dimensions.height} to keep the server fast.
+            </p>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-6">
             <StatCard title="Changed area" value={`${result.metrics.changed_area_percentage}%`}
               subtitle="Of all pixels" icon={Activity} />

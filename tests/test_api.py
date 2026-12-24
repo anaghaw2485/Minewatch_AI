@@ -232,6 +232,17 @@ def test_huge_images_are_refused_before_unpacking(client, monkeypatch):
     assert "megapixels" in response.json()["detail"]
 
 
+def test_big_images_are_shrunk_not_refused(client, monkeypatch):
+    monkeypatch.setattr(backend, "ANALYSIS_MEGAPIXELS", 0.02)  # the test images have 0.06
+    response = upload(client, png(300, 200), png(300, 200))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["resized"] is True
+    assert body["original_dimensions"] == {"width": 300, "height": 200}
+    width, height = body["image_dimensions"]["width"], body["image_dimensions"]["height"]
+    assert width * height <= 20_000 and abs(width / height - 1.5) < 0.02
+
+
 def test_backup_is_a_working_copy(client, db_path, tmp_path, monkeypatch):
     import backup_db
     monkeypatch.setattr(backup_db, "DB_PATH", db_path)

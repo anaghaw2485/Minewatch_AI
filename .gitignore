@@ -58,3 +58,5 @@ runcomd
 
 # Database copies made by backup_db.py
 backups/
+# Local copy of the Turso database and its side files
+*.db-*
