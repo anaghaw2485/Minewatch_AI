@@ -16,7 +16,7 @@ from PIL import Image
 from rasterio.transform import from_origin
 
 import auth
-from sample_sites import SAMPLE_SITES, insert_missing
+from sample_sites import OLD_PLACEHOLDERS, SAMPLE_SITES, insert_missing
 import backend
 import database
 
@@ -235,7 +235,7 @@ def test_huge_images_are_refused_before_unpacking(client, monkeypatch):
     monkeypatch.setattr(backend, "MAX_IMAGE_MEGAPIXELS", 0.05)  # the test images have 0.09
     response = upload(client, png(), png())
     assert response.status_code == 413
-    assert "megapixels" in response.json()["detail"]
+    assert "too large" in response.json()["detail"]
 
 
 def test_big_images_are_shrunk_not_refused(client, monkeypatch):
@@ -307,6 +307,32 @@ def test_sample_site_command_adds_only_missing_sites(client):
     with database.get_connection() as conn:
         assert insert_missing(conn) == 1
         assert insert_missing(conn) == 0
+
+
+def test_older_database_gets_the_sample_mines_once(db_path):
+    database.initialize_database()
+    with database.get_connection() as conn:  # make it look like an older database
+        conn.execute("DELETE FROM mining_sites")
+        conn.execute("DELETE FROM app_settings")
+        for code, name in OLD_PLACEHOLDERS:
+            conn.execute(
+                "INSERT INTO mining_sites (site_code, site_name, location) VALUES (?, ?, 'x')",
+                (code, name),
+            )
+        used = conn.execute("SELECT id FROM mining_sites WHERE site_code = 'India_03'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO environmental_analyses (site_id, start_date, end_date) "
+            "VALUES (?, '2020-01-01', '2025-01-01')",
+            (used,),
+        )
+    database.initialize_database()  # what the next deploy does
+    codes = {site["site_code"] for site in database.get_sites()}
+    # The used placeholder stays; the unused ones go; the mines arrive.
+    assert codes == {"India_03"} | {site[0] for site in SAMPLE_SITES}
+    deleted = database.get_sites()[0]["id"]
+    database.delete_site(deleted)
+    database.initialize_database()  # later restarts change nothing
+    assert deleted not in [site["id"] for site in database.get_sites()]
 
 
 def test_result_images_are_kept_in_the_database(client, tmp_path):

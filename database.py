@@ -301,10 +301,25 @@ def initialize_database():
         # INITIAL MINING SITES
         # ----------------------------------
 
-        if is_new_database:
-            from sample_sites import insert_missing
+        # The sample mines are added once, to new and older databases alike. The
+        # mark afterwards keeps sites deleted later from coming back.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                name TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        if conn.execute(
+            "SELECT 1 FROM app_settings WHERE name = 'sample_sites_added'"
+        ).fetchone() is None:
+            from sample_sites import insert_missing, remove_old_placeholders
 
+            if not is_new_database:
+                remove_old_placeholders(conn)
             insert_missing(conn)
+            conn.execute(
+                "INSERT INTO app_settings (name, value) VALUES ('sample_sites_added', '1')"
+            )
 
     print("MineWatch AI database initialized!")
 
