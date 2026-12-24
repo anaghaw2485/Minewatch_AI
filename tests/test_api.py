@@ -1,7 +1,12 @@
 """API tests. They use a temporary database and fake satellite images, so no
 Copernicus account or internet connection is needed."""
 import io
+import os
 import sqlite3
+
+# Never use the real accounts in .env: no Copernicus calls, no Turso database.
+for name in ("CDSE_CLIENT_ID", "CDSE_CLIENT_SECRET", "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"):
+    os.environ[name] = ""
 
 import numpy as np
 import pytest
@@ -11,6 +16,7 @@ from PIL import Image
 from rasterio.transform import from_origin
 
 import auth
+from sample_sites import SAMPLE_SITES, insert_missing
 import backend
 import database
 
@@ -137,7 +143,7 @@ def test_existing_database_is_upgraded_without_losing_rows(db_path):
 
 
 def test_site_without_coordinates_is_rejected(client):
-    site_id = client.get("/sites").json()[0]["id"]
+    site_id = database.add_site("NO_COORDS", "No coordinates", "Nowhere")
     response = client.post("/environmental/analyze", json={"site_id": site_id, **PERIODS})
     assert response.status_code == 400
 
@@ -169,7 +175,7 @@ def test_every_route_needs_a_login(visitor):
         assert visitor.get(url).status_code == 401
     visitor.headers["Authorization"] = "Bearer made-up"
     assert visitor.delete("/sites/1").status_code == 401
-    assert len(database.get_sites()) == 3
+    assert len(database.get_sites()) == len(SAMPLE_SITES)
 
 
 def test_browser_can_read_the_login_error(visitor):
@@ -243,6 +249,18 @@ def test_big_images_are_shrunk_not_refused(client, monkeypatch):
     assert width * height <= 20_000 and abs(width / height - 1.5) < 0.02
 
 
+def test_same_area_at_another_size_is_matched(client):
+    response = upload(client, png(300, 200), png(600, 400))
+    assert response.status_code == 200
+    assert response.json()["image_dimensions"] == {"width": 300, "height": 200}
+
+
+def test_different_shapes_are_refused_clearly(client):
+    response = upload(client, png(300, 200), png(200, 300))
+    assert response.status_code == 400
+    assert "same area" in response.json()["detail"]
+
+
 def test_backup_is_a_working_copy(client, db_path, tmp_path, monkeypatch):
     import backup_db
     monkeypatch.setattr(backup_db, "DB_PATH", db_path)
@@ -250,7 +268,7 @@ def test_backup_is_a_working_copy(client, db_path, tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["backup_db.py", str(target)])
     backup_db.main()
     with sqlite3.connect(target) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM mining_sites").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM mining_sites").fetchone()[0] == len(SAMPLE_SITES)
         assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
 
 
@@ -275,6 +293,20 @@ def test_deleted_starter_sites_stay_deleted(client):
     assert client.delete(f"/sites/{first}").status_code == 200
     database.initialize_database()  # what every restart does
     assert first not in [site["id"] for site in client.get("/sites").json()]
+
+
+def test_sample_sites_have_map_coordinates(client):
+    sites = client.get("/sites").json()
+    assert len(sites) == len(SAMPLE_SITES)
+    assert all(-90 <= site["latitude"] <= 90 and -180 <= site["longitude"] <= 180 for site in sites)
+
+
+def test_sample_site_command_adds_only_missing_sites(client):
+    first = client.get("/sites").json()[0]["id"]
+    client.delete(f"/sites/{first}")
+    with database.get_connection() as conn:
+        assert insert_missing(conn) == 1
+        assert insert_missing(conn) == 0
 
 
 def test_result_images_are_kept_in_the_database(client, tmp_path):

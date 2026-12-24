@@ -720,7 +720,18 @@ async def analyze_images(
         timings["image_decode_seconds"] = round(perf_counter() - stage_started, 3)
 
         if before.size != after.size:
-            raise HTTPException(status_code=400, detail="Before and After images must have identical dimensions.")
+            before_shape = before.width / before.height
+            after_shape = after.width / after.height
+            if abs(before_shape - after_shape) > 0.03 * before_shape:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"The images have different shapes ({before.width} × {before.height} and "
+                        f"{after.width} × {after.height}). Use two images of the same area."
+                    ),
+                )
+            # Same area at a different resolution: match the after image to the before.
+            after = after.resize(before.size, Image.Resampling.LANCZOS)
 
         original_size = before.size
         analysis_size = shrunk_size(before.size)

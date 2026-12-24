@@ -301,18 +301,10 @@ def initialize_database():
         # INITIAL MINING SITES
         # ----------------------------------
 
-        sites = [
-            ("India_03", "India Mining Site 03", "India"),
-            ("India_06", "India Mining Site 06", "India"),
-            ("America1", "America Mining Site 01", "America")
-        ]
-
         if is_new_database:
-            conn.executemany("""
-                INSERT OR IGNORE INTO mining_sites
-                (site_code, site_name, location)
-                VALUES (?, ?, ?)
-            """, sites)
+            from sample_sites import insert_missing
+
+            insert_missing(conn)
 
     print("MineWatch AI database initialized!")
 

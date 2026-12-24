@@ -4,27 +4,34 @@ import { request } from "../api";
 import ApiImage from "../components/ApiImage";
 import { Button, Card, ErrorNote, Field, PageHeader, StatCard } from "../components/ui";
 import { inputClass } from "../components/helpers";
+import { shrinkImage } from "../components/shrinkImage";
 
-const MAX_MB = 25;
-
-function UploadBox({ title, image, onChoose, onRemove }) {
+function UploadBox({ title, image, busy, onChoose, onRemove }) {
   return (
     <Card className="p-5">
       <h2 className="font-semibold mb-4">{title}</h2>
       <label className="h-56 sm:h-64 border-2 border-dashed border-slate-700 hover:border-emerald-500/50 rounded-xl flex items-center justify-center overflow-hidden cursor-pointer">
-        {image ? (
+        {busy ? (
+          <span className="text-sm text-slate-400 flex items-center gap-2"><Loader2 size={18} className="animate-spin" /> Preparing image...</span>
+        ) : image ? (
           <img src={image.preview} alt={title} className="w-full h-full object-contain" />
         ) : (
           <span className="text-center px-4">
             <ImagePlus size={36} className="mx-auto text-emerald-400 mb-3" />
             <span className="block text-sm">Choose an image</span>
-            <span className="block text-xs text-slate-500 mt-1">JPG or PNG, up to {MAX_MB} MB</span>
+            <span className="block text-xs text-slate-500 mt-1">JPG or PNG, any size</span>
           </span>
         )}
-        <input type="file" accept="image/*" className="sr-only" onChange={e => onChoose(e.target.files[0])} />
+        <input type="file" accept="image/*" className="sr-only" disabled={busy}
+          onChange={e => { onChoose(e.target.files[0]); e.target.value = ""; }} />
       </label>
       {image && (
-        <button type="button" onClick={onRemove} className="text-red-400 text-xs mt-3">Remove image</button>
+        <div className="flex items-center justify-between gap-3 mt-3 text-xs">
+          <button type="button" onClick={onRemove} className="text-red-400">Remove image</button>
+          <span className="text-slate-500">
+            {image.width} × {image.height}{image.shrunkFrom && " (shrunk to upload faster)"}
+          </span>
+        </div>
       )}
     </Card>
   );
@@ -37,6 +44,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [preparing, setPreparing] = useState({});
   const siteId = chosenSite || String(sites[0]?.id ?? "");
 
   // Previews use memory until they are released.
@@ -50,12 +58,19 @@ export default function SatelliteAnalysis({ data, refresh }) {
     setResult(null);
   };
 
-  const choose = (key, file) => {
+  const choose = async (key, file) => {
     if (!file) return;
     if (!file.type.startsWith("image/")) return setError("That file is not an image.");
-    if (file.size > MAX_MB * 1024 * 1024) return setError(`Images must be below ${MAX_MB} MB.`);
-    replace(key, { file, preview: URL.createObjectURL(file) });
     setError("");
+    setPreparing(previous => ({ ...previous, [key]: true }));
+    try {
+      const image = await shrinkImage(file);
+      replace(key, { ...image, preview: URL.createObjectURL(image.file) });
+    } catch {
+      setError("This image could not be opened. Try saving it as JPG or PNG.");
+    } finally {
+      setPreparing(previous => ({ ...previous, [key]: false }));
+    }
   };
 
   const run = async () => {
@@ -99,7 +114,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
         {["before", "after"].map(key => (
-          <UploadBox key={key} title={key === "before" ? "Before image" : "After image"} image={images[key]}
+          <UploadBox key={key} title={key === "before" ? "Before image" : "After image"} image={images[key]} busy={preparing[key]}
             onChoose={file => choose(key, file)}
             onRemove={() => replace(key, null)} />
         ))}
@@ -109,7 +124,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="font-semibold text-lg">Run change detection</h2>
-            <p className="text-xs text-slate-400 mt-1">Both images must have the same size in pixels.</p>
+            <p className="text-xs text-slate-400 mt-1">Use two images of the same area. If their sizes differ a little, the after image is matched to the before image.</p>
           </div>
           <Button onClick={run} disabled={loading || !sites.length} className="w-full sm:w-auto">
             {loading ? <Loader2 size={18} className="animate-spin" /> : <Play size={18} />}
