@@ -53,6 +53,23 @@ def insert_missing(conn):
     return len(missing)
 
 
+def details(site):
+    """Mining type and state of a sample site, from its description and location."""
+    mining_type = site[3].split(".")[0]
+    return {"mining_type": mining_type, "state": site[2].split(",")[0].strip()}
+
+
+def fill_details(conn):
+    """Give sample sites their mining type and state where those are still empty."""
+    for site in SAMPLE_SITES:
+        extra = details(site)
+        conn.execute(
+            "UPDATE mining_sites SET mining_type = ?, state = ? "
+            "WHERE site_code = ? AND COALESCE(mining_type, '') = '' AND COALESCE(state, '') = ''",
+            (extra["mining_type"], extra["state"], site[0]),
+        )
+
+
 # The three placeholder sites older versions started with, without coordinates.
 OLD_PLACEHOLDERS = [
     ("India_03", "India Mining Site 03"),

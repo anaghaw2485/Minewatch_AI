@@ -4,6 +4,7 @@ import { BaseTiles } from "../components/mapParts";
 import { Card, PageHeader } from "../components/ui";
 import { inputClass, isOpen } from "../components/helpers";
 import { dotIcon } from "../components/mapIcon";
+import SiteOptions from "../components/SiteOptions";
 
 const STATUSES = [
   ["Not analysed", "#06b6d4"],
@@ -49,7 +50,7 @@ export default function MiningMap({ data }) {
           <select value={selected} onChange={e => setSelected(e.target.value)} aria-label="Show"
             className={`${inputClass} sm:w-64`}>
             <option value="all">All sites</option>
-            {mapped.map(s => <option key={s.id} value={s.id}>{s.site_name}</option>)}
+            <SiteOptions sites={mapped} />
           </select>
         }
       />

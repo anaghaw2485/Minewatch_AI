@@ -1,0 +1,172 @@
+"""Image analyses that run in the background, one at a time.
+
+An upload is saved to a temporary file and a job row is stored at once, so the
+browser gets an answer in a second and can show each stage while the model
+runs. One worker thread runs the jobs in order: the model needs most of a small
+server's CPU and memory, so running two at once would only make both slower.
+"""
+import json
+import queue
+import threading
+import time
+from uuid import uuid4
+
+from database import get_connection
+from storage import DATA_DIR
+
+UPLOAD_DIR = DATA_DIR / "uploads"
+
+# The stages a job reports, in order. The page shows them as steps.
+STAGES = ("received", "preprocessing", "inference", "results", "done")
+
+# Held while the model runs, also by the older /analyze route.
+model_lock = threading.Lock()
+
+_queue = queue.Queue()
+_worker = None
+_worker_lock = threading.Lock()
+_run_job = None  # set by start_worker: run(job, before_path, after_path, on_stage) -> result
+
+
+def upload_paths(job_id):
+    return UPLOAD_DIR / f"{job_id}_before", UPLOAD_DIR / f"{job_id}_after"
+
+
+def new_job_id():
+    return uuid4().hex[:16]
+
+
+def create_job(job_id, user_id, site_id, before_filename, after_filename):
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO analysis_jobs
+                (id, user_id, site_id, status, stage, before_filename, after_filename)
+            VALUES (?, ?, ?, 'queued', 'received', ?, ?)
+            """,
+            (job_id, user_id, site_id, before_filename, after_filename),
+        )
+    _queue.put(job_id)
+
+
+def _update(job_id, **fields):
+    fields["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    names = ", ".join(f"{name} = ?" for name in fields)
+    with get_connection() as conn:
+        conn.execute(f"UPDATE analysis_jobs SET {names} WHERE id = ?", [*fields.values(), job_id])
+
+
+def _public(row, position=None):
+    job = dict(row)
+    result = job.pop("result_json", None)
+    job["result"] = json.loads(result) if result else None
+    if position is not None:
+        job["queue_position"] = position
+    return job
+
+
+def _positions(conn):
+    """How many jobs are ahead of each waiting job."""
+    rows = conn.execute(
+        "SELECT id FROM analysis_jobs WHERE status IN ('queued', 'running') "
+        "ORDER BY status = 'running' DESC, created_at, rowid"
+    ).fetchall()
+    return {row[0]: index for index, row in enumerate(rows)}
+
+
+def get_job(job_id):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM analysis_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        return _public(row, _positions(conn).get(job_id))
+
+
+def list_jobs(user_id=None, limit=20):
+    """The newest jobs, or one user's newest jobs."""
+    with get_connection() as conn:
+        if user_id is None:
+            rows = conn.execute(
+                "SELECT * FROM analysis_jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM analysis_jobs WHERE user_id = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        positions = _positions(conn)
+    return [_public(row, positions.get(row["id"])) for row in rows]
+
+
+def _remove_uploads(job_id):
+    for path in upload_paths(job_id):
+        path.unlink(missing_ok=True)
+
+
+def _process(job_id):
+    job = get_job(job_id)
+    if job is None or job["status"] != "queued":
+        return
+    before_path, after_path = upload_paths(job_id)
+    try:
+        _update(job_id, status="running", stage="preprocessing")
+
+        def on_stage(stage):
+            _update(job_id, stage=stage)
+
+        with model_lock:
+            result = _run_job(job, before_path, after_path, on_stage)
+        _update(
+            job_id, status="done", stage="done",
+            analysis_id=result["analysis_id"], result_json=json.dumps(result),
+        )
+    except Exception as error:  # the job fails; the worker carries on
+        message = getattr(error, "detail", None) or str(error) or "The analysis failed."
+        print(f"Analysis job {job_id} failed:", repr(error))
+        _update(job_id, status="failed", error=str(message))
+    finally:
+        _remove_uploads(job_id)
+
+
+def _work():
+    while True:
+        job_id = _queue.get()
+        try:
+            _process(job_id)
+        finally:
+            _queue.task_done()
+
+
+def start_worker(run_job):
+    """Start the worker once. Jobs left from before a restart run again if their
+    files survived; otherwise they are marked failed with a clear reason."""
+    global _worker, _run_job
+    _run_job = run_job
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    with _worker_lock:
+        if _worker is not None and _worker.is_alive():
+            return
+        with get_connection() as conn:
+            leftover = conn.execute(
+                "SELECT id FROM analysis_jobs WHERE status IN ('queued', 'running') "
+                "ORDER BY created_at, rowid"
+            ).fetchall()
+        for row in leftover:
+            job_id = row[0]
+            if all(path.exists() for path in upload_paths(job_id)):
+                _update(job_id, status="queued", stage="received")
+                _queue.put(job_id)
+            else:
+                _update(job_id, status="failed",
+                        error="The server restarted before this analysis ran. Please run it again.")
+        _worker = threading.Thread(target=_work, name="analysis-worker", daemon=True)
+        _worker.start()
+
+
+def wait_until_idle(timeout=120):
+    """For tests: wait until every queued job has finished."""
+    deadline = time.time() + timeout
+    while _queue.unfinished_tasks and time.time() < deadline:
+        time.sleep(0.05)
+

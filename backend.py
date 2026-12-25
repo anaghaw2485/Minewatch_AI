@@ -1,4 +1,4 @@
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from io import BytesIO
@@ -9,6 +9,8 @@ import json
 import re
 import math
 import os
+import shutil
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -26,12 +28,14 @@ from ml.satellite_api import fetch_satellite_image_with_scl
 from ml.change_detection import analyze_satellite_pair
 
 import auth
+import jobs
 from storage import OUTPUTS_DIR
 from database import (
     initialize_database,
     save_analysis,
     get_analyses,
     get_analysis_by_id,
+    get_analysis_by_file,
     get_dashboard_stats,
     get_sites,
     get_site_by_id,
@@ -244,12 +248,22 @@ def get_environmental_record(record_id):
 # ============================================================
 # REQUEST MODELS
 # ============================================================
+class SignupRequest(BaseModel):
+    name: str = Field(max_length=100)
+    email: str = Field(max_length=254)
+    username: str = Field(max_length=40)
+    password: str = Field(max_length=auth.MAX_PASSWORD_LENGTH)
+
+
 class LoginRequest(BaseModel):
     username: str = Field(max_length=100)
     password: str = Field(max_length=auth.MAX_PASSWORD_LENGTH)
 
 
 class SiteCreate(BaseModel):
+    state: str = Field(default="", max_length=100)
+    district: str = Field(default="", max_length=100)
+    mining_type: str = Field(default="", max_length=100)
     site_code: str
     site_name: str
     location: str
@@ -259,6 +273,9 @@ class SiteCreate(BaseModel):
 
 
 class SiteUpdate(BaseModel):
+    state: str = Field(default="", max_length=100)
+    district: str = Field(default="", max_length=100)
+    mining_type: str = Field(default="", max_length=100)
     site_name: str
     location: str
     description: str = ""
@@ -291,7 +308,37 @@ app = FastAPI(
 )
 
 # Everything else, including the image folders, needs a login.
-PUBLIC_PATHS = {"/", "/health", "/auth/login", "/docs", "/openapi.json"}
+PUBLIC_PATHS = {"/auth/signup", "/", "/health", "/auth/login", "/docs", "/openapi.json"}
+
+
+# What each role may do besides reading (GET). Admins may do everything.
+ANALYST_ACTIONS = {
+    ("POST", "/analyze"),
+    ("POST", "/analysis-jobs"),
+    ("POST", "/analysis-jobs/zip"),
+}
+
+
+def allowed(role, method, path):
+    if role == auth.ADMIN or method in ("GET", "HEAD") or path == "/auth/logout":
+        return True
+    if role == auth.ANALYST:
+        # Deleting is limited to the analyst's own analyses in the route itself.
+        return (method, path) in ANALYST_ACTIONS or (
+            method == "DELETE" and re.fullmatch(r"/analyses/\d+", path) is not None
+        )
+    return False
+
+
+def user_scope(request):
+    """None when the user may see everyone's analyses, else the user's own id."""
+    user = request.state.user
+    return user["id"] if user["role"] == auth.ANALYST else None
+
+
+def can_see(request, owner_id):
+    scope = user_scope(request)
+    return scope is None or scope == owner_id
 
 
 @app.middleware("http")
@@ -306,11 +353,10 @@ async def require_login(request: Request, call_next):
     if user is None:
         return JSONResponse({"detail": "Please log in."}, status_code=401)
 
-    read_only = request.method in ("GET", "HEAD") or request.url.path == "/auth/logout"
-    if user["role"] != auth.ADMIN and not read_only:
-        return JSONResponse(
-            {"detail": "Your account can view data but not change it."}, status_code=403
-        )
+    if not allowed(user["role"], request.method, request.url.path):
+        message = ("Your account can view data but not change it." if user["role"] == auth.VIEWER
+                   else "Only an administrator can do that.")
+        return JSONResponse({"detail": message}, status_code=403)
 
     request.state.user = user
     request.state.token = token
@@ -343,6 +389,7 @@ def initialize_application():
     auth.create_first_admin()
     print("Database initialized successfully!")
     model = load_model_if_available()
+    jobs.start_worker(run_job)
     if model is None:
         print("WARNING: Siamese U-Net model could not be loaded.")
     else:
@@ -385,6 +432,20 @@ def log_in(data: LoginRequest, request: Request):
     return {"token": token, "user": user}
 
 
+@app.post("/auth/signup", status_code=201)
+def sign_up(data: SignupRequest, request: Request):
+    address = request.client.host if request.client else ""
+    try:
+        token, user = auth.sign_up(data.name, data.email, data.username, data.password, address)
+    except auth.TooManyAttempts:
+        raise HTTPException(status_code=429, detail="Too many new accounts from here. Try again later.")
+    except auth.AccountExists as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    return {"token": token, "user": user}
+
+
 @app.get("/auth/me")
 def current_user(request: Request):
     return request.state.user
@@ -397,7 +458,13 @@ def log_out(request: Request):
 
 
 @app.get("/outputs/{name}")
-def analysis_image(name: str):
+def analysis_image(name: str, request: Request):
+    if user_scope(request) is not None:
+        # An analyst may open only images from its own analyses.
+        result_id = name.split("_")[0]
+        owner = get_analysis_by_file(f"{result_id}_mask.png")
+        if owner is None or not can_see(request, owner["user_id"]):
+            raise HTTPException(status_code=404, detail="File not found.")
     return stored_file_response(name, OUTPUT_DIR)
 
 
@@ -407,8 +474,8 @@ def environmental_image(name: str):
 
 
 @app.get("/dashboard/stats")
-def dashboard_stats():
-    return get_dashboard_stats()
+def dashboard_stats(request: Request):
+    return get_dashboard_stats(user_scope(request))
 
 
 # ============================================================
@@ -436,7 +503,7 @@ def create_mining_site(data: SiteCreate):
     try:
         site_id = add_site(
             data.site_code, data.site_name, data.location, data.description,
-            data.latitude, data.longitude,
+            data.latitude, data.longitude, data.state, data.district, data.mining_type,
         )
         return {"status": "success", "message": "Mining site created successfully.", "site_id": site_id}
     except sqlite3.IntegrityError:
@@ -455,7 +522,7 @@ def edit_mining_site(site_id: int, data: SiteUpdate):
         raise HTTPException(status_code=400, detail="Invalid latitude or longitude.")
     updated = update_site(
         site_id, data.site_name, data.location, data.description,
-        data.latitude, data.longitude,
+        data.latitude, data.longitude, data.state, data.district, data.mining_type,
     )
     return {"status": "success", "message": "Mining site updated successfully.", "updated": updated}
 
@@ -624,22 +691,27 @@ def get_environmental_comparison(site_id: int | None = None):
 # ============================================================
 # EXISTING SIAMESE U-NET ANALYSIS HISTORY
 # ============================================================
-@app.get("/analyses")
-def analysis_history():
-    return get_analyses()
-
-
-@app.get("/analyses/{analysis_id}")
-def single_analysis(analysis_id: int):
+def visible_analysis(request, analysis_id):
     analysis = get_analysis_by_id(analysis_id)
-    if analysis is None:
+    if analysis is None or not can_see(request, analysis.get("user_id")):
         raise HTTPException(status_code=404, detail="Analysis record not found.")
     return analysis
 
 
+@app.get("/analyses")
+def analysis_history(request: Request, site_id: int | None = None):
+    return get_analyses(user_scope(request), site_id)
+
+
+@app.get("/analyses/{analysis_id}")
+def single_analysis(analysis_id: int, request: Request):
+    return visible_analysis(request, analysis_id)
+
+
 @app.delete("/analyses/{analysis_id}")
-def remove_analysis(analysis_id: int):
+def remove_analysis(analysis_id: int, request: Request):
     from database import delete_analysis
+    visible_analysis(request, analysis_id)
     deleted = delete_analysis(analysis_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Analysis record not found.")
@@ -650,8 +722,8 @@ def remove_analysis(analysis_id: int):
 # ALERTS
 # ============================================================
 @app.get("/alerts")
-def environmental_alerts():
-    return get_alerts()
+def environmental_alerts(request: Request):
+    return get_alerts(user_scope(request))
 
 
 @app.patch("/alerts/{alert_id}/status")
@@ -667,182 +739,380 @@ def change_alert_status(alert_id: int, data: AlertStatusUpdate):
 # ============================================================
 # EXISTING SIAMESE U-NET IMAGE UPLOAD ANALYSIS (PRESERVED)
 # ============================================================
+# Formats the server reads, checked from the file's content, not its name.
+IMAGE_FORMATS = {"JPEG", "PNG", "TIFF", "WEBP", "BMP"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
+# A ZIP dataset: its own size, and how many image pairs it may hold.
+MAX_ZIP_MB = int(os.getenv("MINEWATCH_MAX_ZIP_MB", "300"))
+MAX_ZIP_PAIRS = int(os.getenv("MINEWATCH_MAX_ZIP_PAIRS", "20"))
+
+
+def check_image_file(path):
+    """Refuse anything that is not a readable image, before it is queued."""
+    try:
+        with Image.open(path) as image:
+            if image.format not in IMAGE_FORMATS:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"{image.format} images are not supported. Use JPG, PNG, TIFF or WebP.",
+                )
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="This file is not an image the server can read.")
+
+
+async def save_upload(upload, path, max_bytes):
+    """Stream an upload to disk in pieces, so a big file never sits in memory."""
+    written = 0
+    with open(path, "wb") as target:
+        while chunk := await upload.read(1024 * 1024):
+            written += len(chunk)
+            if written > max_bytes:
+                target.close()
+                Path(path).unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"{upload.filename or 'A file'} is larger than {max_bytes // (1024 * 1024)} MB.",
+                )
+            target.write(chunk)
+    if written == 0:
+        Path(path).unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+
+
+def decode_image(path):
+    """Open an image, refusing sizes that would exhaust memory. Returns (image, size)."""
+    with Image.open(path) as source:
+        # The size is known before the pixels are unpacked.
+        if source.width * source.height > MAX_IMAGE_MEGAPIXELS * 1_000_000:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"This image is too large ({source.width} × {source.height}); "
+                    f"the limit is {MAX_IMAGE_MEGAPIXELS:g} megapixels."
+                ),
+            )
+        uploaded_size = source.size
+        # A JPEG can be unpacked at a smaller size directly, which saves memory.
+        source.draft("RGB", shrunk_size(source.size))
+        image = source.convert("RGB")
+        image.load()
+        return image, uploaded_size
+
+
+def run_change_detection(before_path, after_path, site_id, user_id, names, on_stage=lambda stage: None):
+    """Run the model on two image files and save the result. Returns the API response."""
+    started = perf_counter()
+    timings = {}
+    if model is None:
+        raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
+
+    on_stage("preprocessing")
+    stage_started = perf_counter()
+    try:
+        before, original_size = decode_image(before_path)
+        after, _ = decode_image(after_path)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid image file: it may be damaged or incomplete.")
+
+    if before.size != after.size:
+        before_shape = before.width / before.height
+        after_shape = after.width / after.height
+        if abs(before_shape - after_shape) > 0.03 * before_shape:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The images have different shapes ({before.width} × {before.height} and "
+                    f"{after.width} × {after.height}). Use two images of the same area."
+                ),
+            )
+        # Same area at a different resolution: match the after image to the before.
+        after = after.resize(before.size, Image.Resampling.LANCZOS)
+
+    analysis_size = shrunk_size(before.size)
+    if analysis_size != before.size:
+        before = before.resize(analysis_size, Image.Resampling.LANCZOS)
+        after = after.resize(analysis_size, Image.Resampling.LANCZOS)
+    timings["preprocessing_seconds"] = round(perf_counter() - stage_started, 3)
+
+    on_stage("inference")
+    stage_started = perf_counter()
+    prediction_mask, model_name = predict_change(before, after, model=model)
+    timings["model_inference_seconds"] = round(perf_counter() - stage_started, 3)
+
+    on_stage("results")
+    stage_started = perf_counter()
+    changed_pixels = prediction_mask.astype(bool, copy=False)
+    mask_image = Image.fromarray(np.where(changed_pixels, 255, 0).astype(np.uint8))
+
+    # Red overlay, with integer arithmetic instead of float arrays.
+    overlay_array = np.asarray(after, dtype=np.uint8).copy()
+    changed_rgb = overlay_array[changed_pixels].astype(np.uint16)
+    changed_rgb[:, 0] = (changed_rgb[:, 0] * 55 + 11475) // 100
+    changed_rgb[:, 1] = (changed_rgb[:, 1] * 55) // 100
+    changed_rgb[:, 2] = (changed_rgb[:, 2] * 55) // 100
+    overlay_array[changed_pixels] = changed_rgb.astype(np.uint8)
+    overlay_image = Image.fromarray(overlay_array)
+
+    result_id = uuid4().hex[:12]
+    mask_filename = f"{result_id}_mask.png"
+    overlay_filename = f"{result_id}_overlay.jpg"
+    before_filename = f"{result_id}_before.jpg"
+    after_filename = f"{result_id}_after.jpg"
+    store_image(mask_filename, mask_image, "PNG")
+    store_image(overlay_filename, overlay_image, "JPEG")
+    # Smaller copies of the inputs, so the result page and report can show them.
+    store_image(before_filename, before, "JPEG")
+    store_image(after_filename, after, "JPEG")
+
+    total_pixels = int(prediction_mask.size)
+    changed_count = int(np.count_nonzero(prediction_mask))
+    changed_percentage = round((changed_count / total_pixels) * 100, 2) if total_pixels else 0
+
+    analysis_id = save_analysis({
+        "result_id": result_id,
+        "site_id": site_id,
+        "user_id": user_id,
+        "before_filename": names[0],
+        "after_filename": names[1],
+        # Names in the stored_files table (older rows hold disk paths).
+        "mask_path": mask_filename,
+        "overlay_path": overlay_filename,
+        "model_name": model_name,
+        "threshold": model.decision_threshold,
+        "total_pixels": total_pixels,
+        "changed_pixels": changed_count,
+        "changed_area_percentage": changed_percentage,
+        "image_width": before.width,
+        "image_height": before.height,
+    })
+    timings["results_seconds"] = round(perf_counter() - stage_started, 3)
+    timings["total_seconds"] = round(perf_counter() - started, 3)
+    print("Change detection timing:", timings)
+
+    return {
+        "status": "success",
+        "message": "Change detection completed successfully.",
+        "analysis_id": analysis_id,
+        "result_id": result_id,
+        "site_id": site_id,
+        "model": model_name,
+        "device": DEVICE_INFO,
+        "threshold": model.decision_threshold,
+        "image_dimensions": {"width": before.width, "height": before.height},
+        "original_dimensions": {"width": original_size[0], "height": original_size[1]},
+        "resized": tuple(original_size) != before.size,
+        "metrics": {
+            "total_pixels": total_pixels,
+            "changed_pixels": changed_count,
+            "changed_area_percentage": changed_percentage,
+        },
+        "timings": timings,
+        "results": {
+            "mask_url": f"/outputs/{mask_filename}",
+            "overlay_url": f"/outputs/{overlay_filename}",
+            "before_url": f"/outputs/{before_filename}",
+            "after_url": f"/outputs/{after_filename}",
+        },
+    }
+
+
+def check_site(site_id):
+    if site_id is not None and get_site_by_id(site_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid mining site ID.")
+
+
 @app.post("/analyze")
 async def analyze_images(
+    request: Request,
     before_image: UploadFile = File(...),
     after_image: UploadFile = File(...),
     site_id: int | None = Form(default=None),
 ):
-    request_started = perf_counter()
-    timings = {}
+    """Run an analysis and wait for it. The page uses /analysis-jobs instead."""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
+    check_site(site_id)
+    with TemporaryDirectory() as folder:
+        before_path, after_path = Path(folder) / "before", Path(folder) / "after"
+        await save_upload(before_image, before_path, MAX_UPLOAD_MB * 1024 * 1024)
+        await save_upload(after_image, after_path, MAX_UPLOAD_MB * 1024 * 1024)
+        check_image_file(before_path)
+        check_image_file(after_path)
 
-    try:
-        if model is None:
-            raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
-        if site_id is not None and get_site_by_id(site_id) is None:
-            raise HTTPException(status_code=400, detail="Invalid mining site ID.")
-
-        for upload in (before_image, after_image):
-            if upload.size and upload.size > MAX_UPLOAD_MB * 1024 * 1024:
-                raise HTTPException(
-                    status_code=413, detail=f"Each image must be below {MAX_UPLOAD_MB} MB."
+        def run():
+            # In a thread, so the server keeps answering other requests meanwhile.
+            with jobs.model_lock:
+                return run_change_detection(
+                    before_path, after_path, site_id, request.state.user["id"],
+                    (before_image.filename, after_image.filename),
                 )
-
-        stage_started = perf_counter()
-        before_bytes = await before_image.read()
-        after_bytes = await after_image.read()
-        timings["upload_read_seconds"] = round(perf_counter() - stage_started, 3)
-
-        if not before_bytes or not after_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded image is empty.")
-
-        stage_started = perf_counter()
-
-        def decode(data):
-            with Image.open(BytesIO(data)) as source:
-                # The size is known before the pixels are unpacked.
-                if source.width * source.height > MAX_IMAGE_MEGAPIXELS * 1_000_000:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(
-                            f"This image is too large ({source.width} × {source.height}). "
-                            "Reload the page and choose it again: the page shrinks big images before upload."
-                        ),
-                    )
-                uploaded_size = source.size
-                # A JPEG can be unpacked at a smaller size directly, which saves memory.
-                source.draft("RGB", shrunk_size(source.size))
-                image = source.convert("RGB")
-                image.load()
-                return image, uploaded_size
 
         try:
-            before, original_size = decode(before_bytes)
-            after, _ = decode(after_bytes)
+            return await run_in_threadpool(run)
         except HTTPException:
             raise
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid image file.")
-        del before_bytes, after_bytes
-        timings["image_decode_seconds"] = round(perf_counter() - stage_started, 3)
+        except Exception as error:
+            print("Analysis error:", repr(error))
+            raise HTTPException(status_code=500, detail=f"Change detection failed: {error}")
 
-        if before.size != after.size:
-            before_shape = before.width / before.height
-            after_shape = after.width / after.height
-            if abs(before_shape - after_shape) > 0.03 * before_shape:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"The images have different shapes ({before.width} × {before.height} and "
-                        f"{after.width} × {after.height}). Use two images of the same area."
-                    ),
-                )
-            # Same area at a different resolution: match the after image to the before.
-            after = after.resize(before.size, Image.Resampling.LANCZOS)
 
-        analysis_size = shrunk_size(before.size)
-        if analysis_size != before.size:
-            before = before.resize(analysis_size, Image.Resampling.LANCZOS)
-            after = after.resize(analysis_size, Image.Resampling.LANCZOS)
+def run_job(job, before_path, after_path, on_stage):
+    return run_change_detection(
+        before_path, after_path, job["site_id"], job["user_id"],
+        (job["before_filename"], job["after_filename"]), on_stage,
+    )
 
-        stage_started = perf_counter()
-        prediction_mask, model_name = predict_change(before, after, model=model)
-        timings["model_inference_seconds"] = round(perf_counter() - stage_started, 3)
 
-        stage_started = perf_counter()
-        # Build the binary change mask efficiently.
-        changed_pixels = prediction_mask.astype(bool, copy=False)
-        mask_array = np.where(changed_pixels, 255, 0).astype(np.uint8)
-        mask_image = Image.fromarray(mask_array)
-
-        # Create the red overlay using integer arithmetic instead of float arrays.
-        after_array = np.asarray(after, dtype=np.uint8)
-        overlay_array = after_array.copy()
-        changed_rgb = overlay_array[changed_pixels].astype(np.uint16)
-        changed_rgb[:, 0] = (changed_rgb[:, 0] * 55 + 11475) // 100
-        changed_rgb[:, 1] = (changed_rgb[:, 1] * 55) // 100
-        changed_rgb[:, 2] = (changed_rgb[:, 2] * 55) // 100
-        overlay_array[changed_pixels] = changed_rgb.astype(np.uint8)
-        overlay_image = Image.fromarray(overlay_array)
-
-        result_id = uuid4().hex[:12]
-        mask_filename = f"{result_id}_mask.png"
-        overlay_filename = f"{result_id}_overlay.jpg"
-        store_image(mask_filename, mask_image, "PNG")
-        store_image(overlay_filename, overlay_image, "JPEG")
-
-        total_pixels = int(prediction_mask.size)
-        changed_count = int(np.count_nonzero(prediction_mask))
-        changed_percentage = round((changed_count / total_pixels) * 100, 2) if total_pixels else 0
-        timings["overlay_and_file_save_seconds"] = round(perf_counter() - stage_started, 3)
-
-        analysis_data = {
-            "result_id": result_id,
-            "site_id": site_id,
-            "before_filename": before_image.filename,
-            "after_filename": after_image.filename,
-            # Names in the stored_files table (older rows hold disk paths).
-            "mask_path": mask_filename,
-            "overlay_path": overlay_filename,
-            "model_name": model_name,
-            "threshold": model.decision_threshold,
-            "total_pixels": total_pixels,
-            "changed_pixels": changed_count,
-            "changed_area_percentage": changed_percentage,
-            "image_width": before.width,
-            "image_height": before.height,
-        }
-
-        stage_started = perf_counter()
-        analysis_id = save_analysis(analysis_data)
-        timings["database_save_seconds"] = round(perf_counter() - stage_started, 3)
-
-        timings["total_seconds"] = round(perf_counter() - request_started, 3)
-        print("\nSATELLITE CHANGE-DETECTION TIMING")
-        for stage, seconds in timings.items():
-            print(f"{stage}: {seconds:.3f}s")
-
-        return {
-            "status": "success",
-            "message": "Change detection completed successfully.",
-            "analysis_id": analysis_id,
-            "result_id": result_id,
-            "model": model_name,
-            "device": DEVICE_INFO,
-            "threshold": model.decision_threshold,
-            "image_dimensions": {"width": before.width, "height": before.height},
-            "original_dimensions": {"width": original_size[0], "height": original_size[1]},
-            "resized": tuple(original_size) != before.size,
-            "metrics": {
-                "total_pixels": total_pixels,
-                "changed_pixels": changed_count,
-                "changed_area_percentage": changed_percentage,
-            },
-            "timings": timings,
-            "results": {
-                "mask_url": f"/outputs/{mask_filename}",
-                "overlay_url": f"/outputs/{overlay_filename}",
-            },
-        }
-    except HTTPException:
+@app.post("/analysis-jobs", status_code=202)
+async def queue_analysis(
+    request: Request,
+    before_image: UploadFile = File(...),
+    after_image: UploadFile = File(...),
+    site_id: int | None = Form(default=None),
+):
+    """Save the two images and queue the analysis; answers at once."""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
+    check_site(site_id)
+    job_id = jobs.new_job_id()
+    before_path, after_path = jobs.upload_paths(job_id)
+    try:
+        await save_upload(before_image, before_path, MAX_UPLOAD_MB * 1024 * 1024)
+        await save_upload(after_image, after_path, MAX_UPLOAD_MB * 1024 * 1024)
+        check_image_file(before_path)
+        check_image_file(after_path)
+    except Exception:
+        before_path.unlink(missing_ok=True)
+        after_path.unlink(missing_ok=True)
         raise
-    except Exception as error:
-        print("Analysis error:", repr(error))
-        raise HTTPException(status_code=500, detail=f"Change detection failed: {str(error)}")
+    jobs.create_job(job_id, request.state.user["id"], site_id,
+                    before_image.filename, after_image.filename)
+    return jobs.get_job(job_id)
+
+
+BEFORE_WORDS = {"before", "im1", "t1", "old", "a"}
+AFTER_WORDS = {"after", "im2", "t2", "new", "b"}
+
+
+def pair_key(member_name):
+    """('folder/stem', 'before'|'after') for an image in a ZIP, or None."""
+    path = PurePosixPath(member_name)
+    parts = re.split(r"[_\-\s.]+", path.stem.lower())
+    side = ("before" if parts[-1] in BEFORE_WORDS
+            else "after" if parts[-1] in AFTER_WORDS else None)
+    if side is None:
+        return None
+    return f"{path.parent}/{'_'.join(parts[:-1])}", side
+
+
+@app.post("/analysis-jobs/zip", status_code=202)
+async def queue_zip_dataset(
+    request: Request,
+    dataset: UploadFile = File(...),
+    site_id: int | None = Form(default=None),
+):
+    """Queue one analysis per before/after pair in a ZIP file. Files that are not
+    used are listed with the reason, never dropped silently."""
+    if model is None:
+        raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
+    check_site(site_id)
+    created, rejected = [], []
+    with TemporaryDirectory() as folder:
+        archive_path = Path(folder) / "dataset.zip"
+        await save_upload(dataset, archive_path, MAX_ZIP_MB * 1024 * 1024)
+        try:
+            archive = zipfile.ZipFile(archive_path)
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="This file is not a valid ZIP archive.")
+
+        with archive:
+            pairs = {}
+            for member in archive.infolist():
+                if member.is_dir() or "__MACOSX" in member.filename:
+                    continue
+                name = member.filename
+                if PurePosixPath(name).suffix.lower() not in IMAGE_EXTENSIONS:
+                    rejected.append({"file": name, "reason": "Not an image (JPG, PNG, TIFF, WebP)."})
+                    continue
+                if member.file_size > MAX_UPLOAD_MB * 1024 * 1024:
+                    rejected.append({"file": name, "reason": f"Larger than {MAX_UPLOAD_MB} MB."})
+                    continue
+                key = pair_key(name)
+                if key is None:
+                    rejected.append({
+                        "file": name,
+                        "reason": "Name does not end in before/after (or im1/im2), so it has no pair.",
+                    })
+                    continue
+                pairs.setdefault(key[0], {})[key[1]] = member
+
+            for key, sides in sorted(pairs.items()):
+                if len(sides) < 2:
+                    missing = "after" if "before" in sides else "before"
+                    rejected.append({"file": next(iter(sides.values())).filename,
+                                     "reason": f"No matching {missing} image."})
+                    continue
+                if len(created) >= MAX_ZIP_PAIRS:
+                    rejected += [{"file": m.filename, "reason": f"Over the limit of {MAX_ZIP_PAIRS} pairs per ZIP."}
+                                 for m in sides.values()]
+                    continue
+                job_id = jobs.new_job_id()
+                paths = dict(zip(("before", "after"), jobs.upload_paths(job_id)))
+                try:
+                    for side, member in sides.items():
+                        with archive.open(member) as source, open(paths[side], "wb") as target:
+                            shutil.copyfileobj(source, target, 1024 * 1024)
+                        check_image_file(paths[side])
+                except Exception as error:
+                    for path in paths.values():
+                        path.unlink(missing_ok=True)
+                    reason = getattr(error, "detail", None) or "Could not be read."
+                    rejected += [{"file": m.filename, "reason": reason} for m in sides.values()]
+                    continue
+                jobs.create_job(job_id, request.state.user["id"], site_id,
+                                sides["before"].filename, sides["after"].filename)
+                created.append(jobs.get_job(job_id))
+
+    if not created and not rejected:
+        raise HTTPException(status_code=400, detail="The ZIP file is empty.")
+    return {"jobs": created, "rejected": rejected}
+
+
+def visible_job(request, job_id):
+    job = jobs.get_job(job_id)
+    if job is None or not can_see(request, job.get("user_id")):
+        raise HTTPException(status_code=404, detail="Analysis job not found.")
+    return job
+
+
+@app.get("/analysis-jobs")
+def recent_jobs(request: Request):
+    return jobs.list_jobs(user_scope(request))
+
+
+@app.get("/analysis-jobs/{job_id}")
+def job_status(job_id: str, request: Request):
+    return visible_job(request, job_id)
+
 
 
 # ============================================================
 # PDF REPORT GENERATION
 # ============================================================
 @app.get("/reports/analysis/{analysis_id}")
-def download_analysis_report(analysis_id: int):
-    analysis = get_analysis_by_id(analysis_id)
-    if analysis is None:
-        raise HTTPException(status_code=404, detail="Analysis record not found.")
+def download_analysis_report(analysis_id: int, request: Request):
+    analysis = visible_analysis(request, analysis_id)
     try:
         with TemporaryDirectory() as folder:
             # The report reads its images from files.
-            for key in ("mask_path", "overlay_path"):
+            result_id = analysis["result_id"]
+            analysis["before_path"] = f"{result_id}_before.jpg"
+            analysis["after_path"] = f"{result_id}_after.jpg"
+            for key in ("mask_path", "overlay_path", "before_path", "after_path"):
                 name = Path(str(analysis.get(key) or "")).name
                 stored = get_file(name) if FILE_NAME.match(name) else None
                 if stored:

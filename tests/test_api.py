@@ -3,6 +3,7 @@ Copernicus account or internet connection is needed."""
 import io
 import os
 import sqlite3
+import zipfile
 
 # Never use the real accounts in .env: no Copernicus calls, no Turso database.
 for name in ("CDSE_CLIENT_ID", "CDSE_CLIENT_SECRET", "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"):
@@ -19,6 +20,7 @@ import auth
 from sample_sites import OLD_PLACEHOLDERS, SAMPLE_SITES, insert_missing
 import backend
 import database
+import jobs
 
 PASSWORD = "correct horse battery"
 SITE = {
@@ -59,6 +61,8 @@ def db_path(request, tmp_path, monkeypatch):
     monkeypatch.setenv("MINEWATCH_ADMIN_USERNAME", "admin")
     monkeypatch.setenv("MINEWATCH_ADMIN_PASSWORD", PASSWORD)
     monkeypatch.setattr(auth, "_failures", {})
+    monkeypatch.setattr(auth, "_signups", {})
+    monkeypatch.setattr(jobs, "UPLOAD_DIR", tmp_path / "uploads")
     return path
 
 
@@ -191,7 +195,8 @@ def test_browser_can_read_the_login_error(visitor):
 
 def test_viewer_can_look_but_not_change(visitor):
     auth.add_user("guest", PASSWORD, auth.VIEWER)
-    assert log_in(visitor, "guest").json()["user"] == {"username": "guest", "role": "viewer"}
+    user = log_in(visitor, "guest").json()["user"]
+    assert (user["username"], user["role"]) == ("guest", "viewer")
     assert visitor.get("/sites").status_code == 200
     assert visitor.delete("/sites/1").status_code == 403
     assert visitor.post("/sites", json=SITE).status_code == 403
@@ -353,3 +358,186 @@ def test_deleting_a_site_keeps_its_analyses(client):
     client.delete(f"/sites/{site_id}")
     analysis = client.get(f"/analyses/{response.json()['analysis_id']}").json()
     assert analysis["site_id"] is None
+
+
+# ---------------- Sign-up, roles and privacy ----------------
+
+NEW_USER = {"name": "Priya Rao", "email": "Priya@Example.com", "username": "priya",
+            "password": "a-long-enough-password"}
+
+
+def sign_up(visitor, **changes):
+    return visitor.post("/auth/signup", json={**NEW_USER, **changes})
+
+
+def as_user(token):
+    test_client = TestClient(backend.app)
+    test_client.headers["Authorization"] = f"Bearer {token}"
+    return test_client
+
+
+def test_sign_up_makes_an_analyst_who_is_logged_in(visitor):
+    response = sign_up(visitor, role="admin")  # asking to be admin does nothing
+    assert response.status_code == 201
+    body = response.json()
+    assert body["user"]["role"] == "analyst" and body["user"]["email"] == "priya@example.com"
+    me = as_user(body["token"]).get("/auth/me").json()
+    assert me["username"] == "priya" and me["name"] == "Priya Rao"
+
+
+def test_sign_up_refuses_duplicates_and_bad_details(visitor):
+    assert sign_up(visitor).status_code == 201
+    assert sign_up(visitor, email="other@example.com").json()["detail"] == "That username is taken."
+    assert sign_up(visitor, username="PRIYA", email="x@example.com").status_code == 409
+    assert "email" in sign_up(visitor, username="priya2", email="priya@example.COM").json()["detail"]
+    assert sign_up(visitor, username="p2", email="not-an-email").status_code == 400
+    assert sign_up(visitor, username="ab", email="ab@example.com").status_code == 400
+    assert sign_up(visitor, username="pq", email="pq@example.com", password="short").status_code == 400
+
+
+def test_log_in_with_email_or_username(visitor):
+    sign_up(visitor)
+    for name in ("priya", "PRIYA@example.com", " Priya "):
+        response = visitor.post("/auth/login", json={"username": name, "password": NEW_USER["password"]})
+        assert response.status_code == 200, name
+    assert visitor.post("/auth/login", json={"username": "priya", "password": "wrong-password"}).status_code == 401
+
+
+def test_sign_up_is_rate_limited(visitor):
+    for number in range(auth.MAX_SIGNUPS_PER_HOUR):
+        assert sign_up(visitor, username=f"user{number}", email=f"u{number}@example.com").status_code == 201
+    assert sign_up(visitor, username="onemore", email="more@example.com").status_code == 429
+
+
+def test_analyst_sees_only_own_analyses_and_cannot_manage(client, visitor):
+    admin_analysis = upload(client, png(), png()).json()
+    analyst = as_user(sign_up(visitor).json()["token"])
+
+    # Admin-only actions
+    assert analyst.post("/sites", json={**SITE, "site_code": "X1"}).status_code == 403
+    assert analyst.delete("/sites/1").status_code == 403
+    assert analyst.delete(f"/analyses/{admin_analysis['analysis_id']}").status_code == 404
+
+    # Someone else's results are invisible
+    assert analyst.get("/analyses").json() == []
+    for url in (f"/analyses/{admin_analysis['analysis_id']}",
+                f"/reports/analysis/{admin_analysis['analysis_id']}",
+                admin_analysis["results"]["mask_url"]):
+        assert analyst.get(url).status_code == 404, url
+    assert analyst.get("/dashboard/stats").json()["total_analyses"] == 0
+
+    # Own analysis works end to end
+    own = analyst.post("/analyze", files={
+        "before_image": ("b.png", png(), "image/png"), "after_image": ("a.png", png(), "image/png"),
+    }).json()
+    assert [row["id"] for row in analyst.get("/analyses").json()] == [own["analysis_id"]]
+    for url in own["results"].values():
+        assert analyst.get(url).status_code == 200, url
+    assert analyst.get(f"/reports/analysis/{own['analysis_id']}").content[:4] == b"%PDF"
+    # The admin sees both
+    assert len(client.get("/analyses").json()) == 2
+    assert analyst.delete(f"/analyses/{own['analysis_id']}").status_code == 200
+
+
+# ---------------- Background analysis jobs ----------------
+
+def queue(client, before, after, **form):
+    return client.post("/analysis-jobs", data=form, files={
+        "before_image": ("before.png", before, "image/png"),
+        "after_image": ("after.png", after, "image/png"),
+    })
+
+
+def test_job_answers_at_once_then_finishes(client):
+    response = queue(client, png(), png())
+    assert response.status_code == 202
+    job = response.json()
+    assert job["status"] in ("queued", "running") and job["stage"] in jobs.STAGES
+    jobs.wait_until_idle()
+    done = client.get(f"/analysis-jobs/{job['id']}").json()
+    assert done["status"] == "done" and done["stage"] == "done"
+    assert done["result"]["analysis_id"] == done["analysis_id"]
+    assert client.get(done["result"]["results"]["before_url"]).status_code == 200
+    assert job["id"] in [row["id"] for row in client.get("/analysis-jobs").json()]
+    # Upload files are deleted after the run.
+    assert not any(path.exists() for path in jobs.upload_paths(job["id"]))
+
+
+def test_damaged_image_fails_the_job_with_a_reason(client):
+    damaged = png()[:120]  # a valid header, then the data stops
+    job = queue(client, damaged, png()).json()
+    jobs.wait_until_idle()
+    failed = client.get(f"/analysis-jobs/{job['id']}").json()
+    assert failed["status"] == "failed" and "damaged" in failed["error"]
+
+
+def test_files_that_are_not_images_are_refused_before_queueing(client):
+    gif = io.BytesIO()
+    Image.new("RGB", (40, 40)).save(gif, "GIF")
+    assert queue(client, gif.getvalue(), png()).status_code == 415
+    assert queue(client, b"just some text", png()).status_code == 400
+    assert queue(client, b"", png()).status_code == 400
+
+
+def test_other_users_cannot_see_a_job(client, visitor):
+    job = queue(client, png(), png()).json()
+    analyst = as_user(sign_up(visitor).json()["token"])
+    assert analyst.get(f"/analysis-jobs/{job['id']}").status_code == 404
+    assert analyst.get("/analysis-jobs").json() == []
+    jobs.wait_until_idle()
+
+
+def test_zip_dataset_queues_pairs_and_lists_the_rest(client):
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("site1/before.png", png())
+        zipped.writestr("site1/after.png", png())
+        zipped.writestr("site2/im1.png", png())
+        zipped.writestr("site2/im2.png", png())
+        zipped.writestr("site2/ref.png", png())
+        zipped.writestr("jharia_before.png", png())
+        zipped.writestr("notes.txt", "hello")
+    response = client.post("/analysis-jobs/zip", files={"dataset": ("d.zip", archive.getvalue(), "application/zip")})
+    assert response.status_code == 202
+    body = response.json()
+    assert len(body["jobs"]) == 2
+    reasons = {row["file"]: row["reason"] for row in body["rejected"]}
+    assert set(reasons) == {"site2/ref.png", "jharia_before.png", "notes.txt"}
+    assert "No matching after" in reasons["jharia_before.png"]
+    jobs.wait_until_idle()
+    assert all(client.get(f"/analysis-jobs/{job['id']}").json()["status"] == "done" for job in body["jobs"])
+    assert client.post("/analysis-jobs/zip", files={"dataset": ("d.zip", b"not a zip", "application/zip")}).status_code == 400
+
+
+def test_dashboard_counts_pending_analyses(client):
+    assert client.get("/dashboard/stats").json()["pending_analyses"] == 0
+
+
+# ---------------- Mining sites ----------------
+
+def test_site_details_and_its_analyses(client):
+    site = {**SITE, "state": "Jharkhand", "district": "Dhanbad", "mining_type": "Coal"}
+    site_id = client.post("/sites", json=site).json()["site_id"]
+    upload(client, png(), png())  # an analysis without a site
+    client.post("/analyze", data={"site_id": site_id}, files={
+        "before_image": ("b.png", png(), "image/png"), "after_image": ("a.png", png(), "image/png"),
+    })
+    saved = next(s for s in client.get("/sites").json() if s["id"] == site_id)
+    assert (saved["district"], saved["mining_type"], saved["analysis_count"]) == ("Dhanbad", "Coal", 1)
+    assert len(client.get(f"/analyses?site_id={site_id}").json()) == 1
+    client.put(f"/sites/{site_id}", json={**site, "mining_type": "Iron ore"})
+    assert client.get(f"/sites/{site_id}").json()["mining_type"] == "Iron ore"
+
+
+def test_old_scrypt_passwords_still_work_and_are_upgraded(visitor):
+    salt = b"0123456789abcdef"
+    old_hash = f"{salt.hex()}:{auth._scrypt(PASSWORD, salt).hex()}"
+    with database.get_connection() as conn:
+        conn.execute("UPDATE users SET password_hash = ? WHERE username = 'admin'", (old_hash,))
+    assert log_in(visitor).status_code == 200
+    with database.get_connection() as conn:
+        stored = conn.execute("SELECT password_hash FROM users WHERE username = 'admin'").fetchone()[0]
+    assert stored.startswith("$argon2id$")
+    visitor.headers.pop("Authorization", None)
+    assert log_in(visitor).status_code == 200  # the new hash works too
+    assert visitor.post("/auth/login", json={"username": "admin", "password": "wrong password!"}).status_code == 401

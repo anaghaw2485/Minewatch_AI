@@ -1,6 +1,7 @@
 """Manage MineWatch AI accounts.
 
     python manage_users.py add NAME            can change data
+    python manage_users.py add NAME --analyst  runs analyses, sees only its own
     python manage_users.py add NAME --viewer   can only look
     python manage_users.py password NAME       set a new password
     python manage_users.py remove NAME
@@ -32,6 +33,7 @@ def main():
     add = commands.add_parser("add", help="create an account")
     add.add_argument("name")
     add.add_argument("--viewer", action="store_true", help="can look but not change anything")
+    add.add_argument("--analyst", action="store_true", help="runs analyses, sees only its own")
     for command, text in (("password", "set a new password"), ("remove", "delete an account")):
         commands.add_parser(command, help=text).add_argument("name")
     commands.add_parser("list", help="show all accounts")
@@ -46,13 +48,14 @@ def main():
         return
     try:
         if args.command == "add":
-            auth.add_user(args.name, ask_password(), auth.VIEWER if args.viewer else auth.ADMIN)
+            role = auth.VIEWER if args.viewer else auth.ANALYST if args.analyst else auth.ADMIN
+            auth.add_user(args.name, ask_password(), role)
             found = True
         elif args.command == "password":
             found = auth.set_password(args.name, ask_password())
         else:
             found = auth.remove_user(args.name)
-    except sqlite3.IntegrityError:
+    except (sqlite3.IntegrityError, auth.AccountExists):
         sys.exit(f"The account '{args.name}' already exists.")
     except ValueError as error:
         sys.exit(str(error))

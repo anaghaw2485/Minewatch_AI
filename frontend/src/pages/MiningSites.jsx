@@ -1,13 +1,17 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { MapContainer, Marker, useMapEvents } from "react-leaflet";
-import { CheckCircle, Loader2, MapPin, Mountain, Pencil, Plus, Save, Search, Trash2, X } from "lucide-react";
+import { CheckCircle, History, Loader2, MapPin, Mountain, Pencil, Plus, Satellite, Save, Search, Trash2, X } from "lucide-react";
 import { request } from "../api";
 import { BaseTiles } from "../components/mapParts";
 import { Button, Card, Empty, ErrorNote, Field, PageHeader, SecondaryButton } from "../components/ui";
-import { inputClass } from "../components/helpers";
+import { formatDate, inputClass } from "../components/helpers";
 import { dotIcon } from "../components/mapIcon";
 
-const EMPTY = { site_code: "", site_name: "", location: "", description: "" };
+const TEXT_FIELDS = ["site_code", "site_name", "location", "state", "district", "mining_type", "description"];
+const EMPTY = Object.fromEntries(TEXT_FIELDS.map(key => [key, ""]));
+const MINING_TYPES = ["Coal", "Copper", "Gold", "Iron ore", "Bauxite", "Limestone", "Diamonds", "Lignite", "Sand and gravel", "Other"];
+const countryOf = site => site.location?.split(",").pop().trim() || "";
 const pickedIcon = dotIcon("#10d99a");
 
 function ClickToPlace({ position, setPosition }) {
@@ -53,12 +57,9 @@ function LocationPicker({ position, setPosition }) {
 }
 
 function SiteForm({ editing, onDone, onCancel }) {
-  const [form, setForm] = useState(editing ? {
-    site_code: editing.site_code,
-    site_name: editing.site_name,
-    location: editing.location || "",
-    description: editing.description || "",
-  } : EMPTY);
+  const [form, setForm] = useState(
+    editing ? Object.fromEntries(TEXT_FIELDS.map(key => [key, editing[key] || ""])) : EMPTY
+  );
   const [position, setPosition] = useState(
     editing?.latitude != null && editing?.longitude != null
       ? { latitude: Number(editing.latitude), longitude: Number(editing.longitude) }
@@ -112,6 +113,17 @@ function SiteForm({ editing, onDone, onCancel }) {
             <input id="location" required value={form.location} onChange={set("location")}
               placeholder="For example Jharkhand, India" className={inputClass} />
           </Field>
+          <Field label="Mining type" htmlFor="mining_type">
+            <input id="mining_type" list="mining-types" value={form.mining_type} onChange={set("mining_type")}
+              placeholder="For example Coal" maxLength={100} className={inputClass} />
+            <datalist id="mining-types">{MINING_TYPES.map(type => <option key={type} value={type} />)}</datalist>
+          </Field>
+          <Field label="State or province (optional)" htmlFor="state">
+            <input id="state" value={form.state} onChange={set("state")} maxLength={100} className={inputClass} />
+          </Field>
+          <Field label="District (optional)" htmlFor="district">
+            <input id="district" value={form.district} onChange={set("district")} maxLength={100} className={inputClass} />
+          </Field>
           <Field label="Description (optional)" htmlFor="description">
             <input id="description" value={form.description} onChange={set("description")} className={inputClass} />
           </Field>
@@ -127,8 +139,19 @@ function SiteForm({ editing, onDone, onCancel }) {
   );
 }
 
-export default function MiningSites({ data, refresh, canEdit }) {
+function Filter({ label, value, onChange, options }) {
+  return (
+    <select aria-label={label} value={value} onChange={e => onChange(e.target.value)} className={`${inputClass} sm:w-48`}>
+      <option value="">{label}: all</option>
+      {options.map(option => <option key={option} value={option}>{option}</option>)}
+    </select>
+  );
+}
+
+export default function MiningSites({ data, refresh, canEdit, canAnalyse }) {
   const { sites } = data;
+  const [type, setType] = useState("");
+  const [country, setCountry] = useState("");
   // null: no form. "new": a new site. Otherwise the site being edited.
   const [form, setForm] = useState(null);
   const [search, setSearch] = useState("");
@@ -145,9 +168,15 @@ export default function MiningSites({ data, refresh, canEdit }) {
     }
   };
 
-  const shown = sites.filter(site =>
-    `${site.site_name} ${site.site_code} ${site.location}`.toLowerCase().includes(search.toLowerCase())
-  );
+  const distinct = values => [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const types = distinct(sites.map(site => site.mining_type));
+  const countries = distinct(sites.map(countryOf));
+  const shown = sites
+    .filter(site => `${site.site_name} ${site.site_code} ${site.location} ${site.state} ${site.district} ${site.mining_type} ${site.description}`
+      .toLowerCase().includes(search.toLowerCase()))
+    .filter(site => !type || site.mining_type === type)
+    .filter(site => !country || countryOf(site) === country)
+    .sort((a, b) => a.site_name.localeCompare(b.site_name));
 
   return (
     <>
@@ -170,11 +199,16 @@ export default function MiningSites({ data, refresh, canEdit }) {
 
       <div className="mb-5"><ErrorNote>{error}</ErrorNote></div>
 
-      <Card className="px-4 py-1 mb-6 flex items-center gap-3">
-        <Search size={18} className="text-slate-400 shrink-0" />
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search sites"
-          aria-label="Search sites" className="bg-transparent w-full outline-none py-3 text-sm" />
-      </Card>
+      <div className="flex flex-col sm:flex-row gap-3 mb-6">
+        <Card className="px-4 py-1 flex items-center gap-3 flex-1">
+          <Search size={18} className="text-slate-400 shrink-0" />
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by name, place or mineral"
+            aria-label="Search sites" className="bg-transparent w-full outline-none py-3 text-sm" />
+        </Card>
+        {types.length > 1 && <Filter label="Mining type" value={type} onChange={setType} options={types} />}
+        {countries.length > 1 && <Filter label="Country" value={country} onChange={setCountry} options={countries} />}
+      </div>
+      <p className="text-xs text-slate-500 -mt-3 mb-5">{shown.length} of {sites.length} sites</p>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
         {shown.map(site => (
@@ -186,13 +220,31 @@ export default function MiningSites({ data, refresh, canEdit }) {
                 <p className="text-emerald-400 text-xs mt-1 break-all">{site.site_code}</p>
               </div>
             </div>
-            <p className="text-sm text-slate-300 mt-4 flex gap-2"><MapPin size={16} className="shrink-0 mt-0.5" /> {site.location || "No location name"}</p>
+            <p className="text-sm text-slate-300 mt-4 flex gap-2"><MapPin size={16} className="shrink-0 mt-0.5" />
+              {[site.district, site.location].filter(Boolean).join(", ") || "No location name"}
+            </p>
+            {site.mining_type && (
+              <span className="self-start mt-3 text-xs px-2 py-1 rounded-full bg-emerald-500/10 text-emerald-300">{site.mining_type}</span>
+            )}
             {site.description && <p className="text-sm text-slate-400 mt-2">{site.description}</p>}
             <p className={`text-xs mt-3 ${site.latitude != null ? "text-slate-500" : "text-amber-400"}`}>
               {site.latitude != null && site.longitude != null
                 ? `${site.latitude}, ${site.longitude}`
                 : "Not on the map yet. Edit the site to place it."}
             </p>
+            <p className="text-xs text-slate-400 mt-2 flex items-center gap-1.5">
+              <History size={14} />
+              {site.analysis_count
+                ? <Link to={`/history?site=${site.id}`} className="underline hover:text-slate-200">
+                    {site.analysis_count} image {site.analysis_count === 1 ? "analysis" : "analyses"} · last {formatDate(site.last_analysis_at)}
+                  </Link>
+                : "No image analyses yet"}
+            </p>
+            {canAnalyse && (
+              <Link to={`/analysis?site=${site.id}`} className="mt-4 text-sm text-emerald-400 flex items-center gap-2 hover:text-emerald-300">
+                <Satellite size={15} /> Analyse this site
+              </Link>
+            )}
             {canEdit && (
               <div className="flex gap-3 mt-auto pt-5">
                 <SecondaryButton onClick={() => { setForm(site); window.scrollTo({ top: 0, behavior: "smooth" }); }} className="flex-1">

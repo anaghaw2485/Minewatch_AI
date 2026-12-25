@@ -1,9 +1,9 @@
 import { useNavigate } from "react-router-dom";
-import { AlertTriangle, Mountain, RefreshCw, Satellite, ScanLine } from "lucide-react";
+import { AlertTriangle, Loader2, Mountain, PlayCircle, RefreshCw, Satellite } from "lucide-react";
 import ChangeChart from "../components/ChangeChart";
-import { Button, Card, Loading, StatCard } from "../components/ui";
+import { Button, Card, Loading, SecondaryButton, StatCard } from "../components/ui";
 
-export default function Overview({ data, refresh, canEdit }) {
+export default function Overview({ data, refresh, canAnalyse, user }) {
   const navigate = useNavigate();
   const { stats, analyses, loading } = data;
 
@@ -13,17 +13,27 @@ export default function Overview({ data, refresh, canEdit }) {
         <div className="mining-hero-content">
           <div className="hero-eyebrow"><span className="status-dot" /> SATELLITE MINING MONITORING</div>
           <h1>MineWatch <span>AI</span></h1>
-          <p>Watch registered mining sites for changes in land, vegetation and water.</p>
-          {canEdit && (
-            <Button onClick={() => navigate("/analysis")} className="mt-6">
-              <Satellite size={18} /> Start new analysis
-            </Button>
-          )}
+          <p>
+            Compare a before and an after satellite image of a mine: a trained Siamese U-Net marks every area
+            that changed, such as new pits, spoil heaps and cleared land.
+          </p>
+          <div className="flex flex-wrap gap-3 mt-6">
+            {canAnalyse && (
+              <Button onClick={() => navigate("/analysis")}>
+                <Satellite size={18} /> Start new analysis
+              </Button>
+            )}
+            <SecondaryButton onClick={() => navigate("/demo")} className="bg-[#07131b]/70">
+              <PlayCircle size={18} /> Try the demo
+            </SecondaryButton>
+          </div>
         </div>
       </section>
 
       <div className="flex justify-between items-center gap-4">
-        <h2 className="text-xl font-bold">Overview</h2>
+        <h2 className="text-xl font-bold">
+          {user?.role === "analyst" ? `Welcome, ${user.name || user.username}` : "Overview"}
+        </h2>
         <button type="button" onClick={refresh} aria-label="Refresh" title="Refresh"
           className="glass-panel p-3 text-emerald-400">
           <RefreshCw size={18} />
@@ -35,10 +45,10 @@ export default function Overview({ data, refresh, canEdit }) {
           <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-6">
             <StatCard title="Mining sites" value={stats.total_sites ?? 0}
               subtitle="Registered for monitoring" icon={Mountain} />
-            <StatCard title="Image analyses" value={stats.total_analyses ?? 0}
-              subtitle="Completed" icon={Satellite} />
-            <StatCard title="Average change" value={`${stats.average_change_percentage ?? 0}%`}
-              subtitle="Of pixels, across analyses" icon={ScanLine} color="cyan" />
+            <StatCard title={user?.role === "analyst" ? "Your analyses" : "Image analyses"} value={stats.total_analyses ?? 0}
+              subtitle={stats.total_analyses ? `Average ${stats.average_change_percentage}% of pixels changed` : "Completed"} icon={Satellite} />
+            <StatCard title="In progress" value={stats.pending_analyses ?? 0}
+              subtitle="Waiting or running" icon={Loader2} color="cyan" />
             <StatCard title="Open alerts" value={stats.open_alerts ?? 0}
               subtitle="Waiting for review" icon={AlertTriangle} color="amber" />
           </div>

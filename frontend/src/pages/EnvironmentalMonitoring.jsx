@@ -4,6 +4,7 @@ import { request } from "../api";
 import ApiImage from "../components/ApiImage";
 import { Button, Card, Empty, ErrorNote, Field, PageHeader, StatCard } from "../components/ui";
 import { inputClass, formatDate } from "../components/helpers";
+import SiteOptions from "../components/SiteOptions";
 
 const hasCoordinates = site => site?.latitude != null && site?.longitude != null;
 
@@ -122,7 +123,7 @@ export default function EnvironmentalMonitoring({ data, canEdit }) {
             : "This site is not on the map yet.")}>
           <select id="env-site" value={siteId} onChange={e => chooseSite(e.target.value)} className={`${inputClass} md:max-w-md`}>
             {!siteId && <option value="">Choose a site</option>}
-            {sites.map(s => <option key={s.id} value={s.id}>{s.site_name}{s.location ? `, ${s.location}` : ""}</option>)}
+            <SiteOptions sites={sites} />
           </select>
         </Field>
 
