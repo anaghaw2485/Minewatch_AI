@@ -509,6 +509,28 @@ def test_zip_dataset_queues_pairs_and_lists_the_rest(client):
     assert client.post("/analysis-jobs/zip", files={"dataset": ("d.zip", b"not a zip", "application/zip")}).status_code == 400
 
 
+# Serverless hosts (Vercel) stop background threads, so each analysis runs
+# inside its own upload request instead.
+def test_inline_mode_finishes_in_the_request(client, monkeypatch):
+    monkeypatch.setattr(jobs, "INLINE", True)
+    job = queue(client, png(), png()).json()
+    assert job["status"] == "done" and job["result"]["analysis_id"] == job["analysis_id"]
+    assert client.get("/health").json()["features"]["zip_datasets"] is False
+    response = client.post("/analysis-jobs/zip", files={"dataset": ("d.zip", b"PK", "application/zip")})
+    assert response.status_code == 501
+
+
+def test_job_stopped_by_the_host_is_marked_failed(client, monkeypatch):
+    jobs.create_job("stuck", 1, None, "a.png", "b.png")
+    jobs.wait_until_idle()
+    with database.get_connection() as conn:
+        conn.execute("UPDATE analysis_jobs SET status = 'running', "
+                     "updated_at = datetime('now', '-10 minutes') WHERE id = 'stuck'")
+    monkeypatch.setattr(jobs, "TIMEOUT_MINUTES", 6)
+    job = client.get("/analysis-jobs/stuck").json()
+    assert job["status"] == "failed" and "longer than this server allows" in job["error"]
+
+
 def test_dashboard_counts_pending_analyses(client):
     assert client.get("/dashboard/stats").json()["pending_analyses"] == 0
 

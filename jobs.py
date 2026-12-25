@@ -6,6 +6,7 @@ runs. One worker thread runs the jobs in order: the model needs most of a small
 server's CPU and memory, so running two at once would only make both slower.
 """
 import json
+import os
 import queue
 import threading
 import time
@@ -15,6 +16,12 @@ from database import get_connection
 from storage import DATA_DIR
 
 UPLOAD_DIR = DATA_DIR / "uploads"
+
+# MINEWATCH_RUN_JOBS_INLINE=1: run each analysis inside its upload request. For
+# serverless hosts such as Vercel, which stop a background thread as soon as the
+# response is sent. Jobs that outlive the host's time limit are marked failed.
+INLINE = os.getenv("MINEWATCH_RUN_JOBS_INLINE") == "1"
+TIMEOUT_MINUTES = float(os.getenv("MINEWATCH_JOB_TIMEOUT_MINUTES", "6" if INLINE else "0"))
 
 # The stages a job reports, in order. The page shows them as steps.
 STAGES = ("received", "preprocessing", "inference", "results", "done")
@@ -46,7 +53,13 @@ def create_job(job_id, user_id, site_id, before_filename, after_filename):
             """,
             (job_id, user_id, site_id, before_filename, after_filename),
         )
-    _queue.put(job_id)
+    if not INLINE:
+        _queue.put(job_id)
+
+
+def run_now(job_id):
+    """Inline mode: run the job here and now, in the caller's thread."""
+    _process(job_id)
 
 
 def _update(job_id, **fields):
@@ -65,6 +78,18 @@ def _public(row, position=None):
     return job
 
 
+def _expire_stale(conn):
+    """A job the host stopped (for example at its time limit) never reports back."""
+    if TIMEOUT_MINUTES <= 0:
+        return
+    conn.execute(
+        "UPDATE analysis_jobs SET status = 'failed', error = ? "
+        "WHERE status IN ('queued', 'running') AND updated_at < datetime('now', ?)",
+        ("The analysis took longer than this server allows. Try a smaller image.",
+         f"-{TIMEOUT_MINUTES} minutes"),
+    )
+
+
 def _positions(conn):
     """How many jobs are ahead of each waiting job."""
     rows = conn.execute(
@@ -76,6 +101,7 @@ def _positions(conn):
 
 def get_job(job_id):
     with get_connection() as conn:
+        _expire_stale(conn)
         row = conn.execute("SELECT * FROM analysis_jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
             return None
@@ -85,6 +111,7 @@ def get_job(job_id):
 def list_jobs(user_id=None, limit=20):
     """The newest jobs, or one user's newest jobs."""
     with get_connection() as conn:
+        _expire_stale(conn)
         if user_id is None:
             rows = conn.execute(
                 "SELECT * FROM analysis_jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
@@ -144,22 +171,30 @@ def start_worker(run_job):
     global _worker, _run_job
     _run_job = run_job
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if INLINE:
+        return  # no worker: each request runs its own job
     with _worker_lock:
         if _worker is not None and _worker.is_alive():
             return
         with get_connection() as conn:
             leftover = conn.execute(
-                "SELECT id FROM analysis_jobs WHERE status IN ('queued', 'running') "
+                "SELECT id, status FROM analysis_jobs WHERE status IN ('queued', 'running') "
                 "ORDER BY created_at, rowid"
             ).fetchall()
         for row in leftover:
-            job_id = row[0]
-            if all(path.exists() for path in upload_paths(job_id)):
-                _update(job_id, status="queued", stage="received")
+            job_id, status = row[0], row[1]
+            if status == "running":
+                # It was running when the server stopped, perhaps because it ran
+                # out of memory. Running it again could crash the server again.
+                _remove_uploads(job_id)
+                _update(job_id, status="failed", error=(
+                    "The server stopped while running this analysis, possibly because the "
+                    "image needed more memory than the server has. Try a smaller image."))
+            elif all(path.exists() for path in upload_paths(job_id)):
                 _queue.put(job_id)
             else:
                 _update(job_id, status="failed",
-                        error="The server restarted before this analysis ran. Please run it again.")
+                        error="The server restarted before this analysis started. Please run it again.")
         _worker = threading.Thread(target=_work, name="analysis-worker", daemon=True)
         _worker.start()
 

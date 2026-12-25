@@ -2,7 +2,8 @@
 
 Put TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in .env (or set them), then run:
 
-    python check_turso.py
+    python check_turso.py            the way Render uses it (a local copy)
+    python check_turso.py --remote   the way Vercel uses it (directly, no copy)
 
 It works in a scratch table that it removes afterwards, and does not touch the
 app's data.
@@ -20,6 +21,9 @@ load_dotenv()
 if not os.getenv("TURSO_DATABASE_URL"):
     sys.exit("Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN first (see .env.example).")
 
+if "--remote" in sys.argv:
+    os.environ["MINEWATCH_TURSO_REMOTE"] = "1"
+    print("Checking direct (remote) mode, as on Vercel.")
 # A throwaway local copy, so this check never mixes with the app's own copy.
 os.environ["MINEWATCH_DB_PATH"] = str(Path(tempfile.mkdtemp()) / "check.db")
 import database  # noqa: E402
