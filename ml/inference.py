@@ -44,8 +44,10 @@ ORT_THREADS = max(
     1, int(os.getenv("MINEWATCH_ORT_THREADS", "8"))
 )
 
+# One tile at a time by default: with 4 tiles ONNX Runtime needs about 830 MB,
+# with 1 about 140 MB, and runs only a few percent slower per tile.
 BATCH_SIZE = max(
-    1, int(os.getenv("MINEWATCH_INFERENCE_BATCH_SIZE", "4"))
+    1, int(os.getenv("MINEWATCH_INFERENCE_BATCH_SIZE", "1"))
 )
 
 if torch is not None:
@@ -115,6 +117,10 @@ def load_model_if_available(force_reload=False):
 
                 options.intra_op_num_threads = ORT_THREADS
                 options.inter_op_num_threads = 1
+                # Without these, ONNX Runtime keeps its largest working memory
+                # reserved after each run, which a 512 MB server cannot afford.
+                options.enable_cpu_mem_arena = False
+                options.enable_mem_pattern = False
 
                 options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 options.graph_optimization_level = (

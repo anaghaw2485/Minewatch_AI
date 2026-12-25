@@ -10,6 +10,7 @@ import re
 import math
 import os
 import shutil
+import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -69,6 +70,9 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
+# The host's limit on one whole request, if it has one; the page then compresses
+# the two images to fit.
+MAX_REQUEST_MB = float(os.getenv("MINEWATCH_MAX_REQUEST_MB", "0"))
 # A small file can still unpack into a huge image, so limit pixels too. (A new
 # name: an older MINEWATCH_MAX_IMAGE_MEGAPIXELS left on a host is ignored.)
 MAX_IMAGE_MEGAPIXELS = float(os.getenv("MINEWATCH_MAX_DECODE_MEGAPIXELS", "50"))
@@ -343,6 +347,8 @@ def can_see(request, owner_id):
 
 @app.middleware("http")
 async def require_login(request: Request, call_next):
+    if not _started:
+        await run_in_threadpool(ensure_started)
     if request.url.path in PUBLIC_PATHS:
         return await call_next(request)
 
@@ -375,11 +381,20 @@ app.add_middleware(
 
 
 model = None
+_started = False
+_start_lock = threading.Lock()
+
+
+def ensure_started():
+    """Set up on the first request, for hosts that skip startup events (Vercel)."""
+    with _start_lock:
+        if not _started:
+            initialize_application()
 
 
 @app.on_event("startup")
 def initialize_application():
-    global model
+    global model, _started
     print("\n================================")
     print("     MINEWATCH AI STARTING")
     print("================================")
@@ -396,6 +411,7 @@ def initialize_application():
         print("Siamese U-Net loaded successfully!")
         print("Device:", DEVICE_INFO)
         print("Threshold:", model.decision_threshold)
+    _started = True
     print("MineWatch AI is ready!")
 
 
@@ -411,7 +427,18 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"status": "healthy", "model_loaded": model is not None, "device": DEVICE_INFO}
+    return {
+        "status": "healthy",
+        "model_loaded": model is not None,
+        "device": DEVICE_INFO,
+        # What the page should offer on this server.
+        "features": {
+            "background_jobs": not jobs.INLINE,
+            "zip_datasets": not jobs.INLINE,
+            # Serverless hosts cap the size of one request (Vercel: 4.5 MB).
+            "max_request_mb": MAX_REQUEST_MB or None,
+        },
+    }
 
 
 # ============================================================
@@ -991,6 +1018,8 @@ async def queue_analysis(
         raise
     jobs.create_job(job_id, request.state.user["id"], site_id,
                     before_image.filename, after_image.filename)
+    if jobs.INLINE:
+        await run_in_threadpool(jobs.run_now, job_id)
     return jobs.get_job(job_id)
 
 
@@ -1017,6 +1046,12 @@ async def queue_zip_dataset(
 ):
     """Queue one analysis per before/after pair in a ZIP file. Files that are not
     used are listed with the reason, never dropped silently."""
+    if jobs.INLINE:
+        raise HTTPException(
+            status_code=501,
+            detail="ZIP datasets need a background worker, which this server does not run. "
+                   "Upload image pairs one at a time.",
+        )
     if model is None:
         raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
     check_site(site_id)

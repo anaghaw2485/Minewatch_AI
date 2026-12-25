@@ -4,7 +4,7 @@ import {
   Activity, AlertTriangle, BarChart3, CheckCircle, Circle, FileArchive, ImagePlus, Loader2,
   Play, RotateCcw, ScanLine, Upload, X,
 } from "lucide-react";
-import { request, upload } from "../api";
+import { imageByteBudget, request, serverFeatures, upload } from "../api";
 import ApiImage from "../components/ApiImage";
 import { Button, Card, ErrorNote, Field, PageHeader, SecondaryButton, StatCard } from "../components/ui";
 import { formatDate, groupSites, inputClass } from "../components/helpers";
@@ -156,6 +156,8 @@ export default function SatelliteAnalysis({ data, refresh }) {
   const [error, setError] = useState("");
   const [jobs, setJobs] = useState([]);
   const [lastPair, setLastPair] = useState({});
+  const [features, setFeatures] = useState({ background_jobs: true, zip_datasets: true });
+  useEffect(() => { serverFeatures().then(setFeatures); }, []);
   const selectedJob = params.get("job");
   const siteId = chosenSite || String(groupSites(sites)[0]?.[1][0]?.id ?? "");
 
@@ -174,7 +176,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
     setError("");
     setPreparing(previous => ({ ...previous, [key]: true }));
     try {
-      const image = await shrinkImage(file);
+      const image = await shrinkImage(file, { maxBytes: await imageByteBudget() });
       setImage(key, { ...image, name: file.name, preview: URL.createObjectURL(image.file) });
     } catch {
       setError(`${file.name} could not be opened. It may be damaged; try saving it again as JPG or PNG.`);
@@ -256,7 +258,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
     <>
       <PageHeader
         title="Satellite analysis"
-        description="Upload a before and an after image of the same area. The AI model marks the pixels that changed. Analyses run in the background: you can open other pages meanwhile."
+        description="Upload a before and an after image of the same area. The AI model marks the pixels that changed."
       />
 
       <Card className="p-5 sm:p-6 mb-6">
@@ -270,7 +272,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
       </Card>
 
       <div role="tablist" className="inline-flex gap-1 p-1 mb-6 rounded-lg bg-[#0b1720] border border-slate-800">
-        {[["pair", "One image pair"], ["zip", "ZIP dataset"]].map(([key, label]) => (
+        {[["pair", "One image pair"], ...(features.zip_datasets ? [["zip", "ZIP dataset"]] : [])].map(([key, label]) => (
           <button key={key} type="button" role="tab" aria-selected={mode === key} onClick={() => { setMode(key); setError(""); }}
             className={`px-4 py-2 rounded-md text-sm ${mode === key ? "bg-emerald-500/15 text-emerald-300" : "text-slate-400"}`}>
             {label}
@@ -329,7 +331,7 @@ export default function SatelliteAnalysis({ data, refresh }) {
           </div>
           <Button onClick={mode === "pair" ? runPair : runZip} disabled={sending} className="px-7">
             {sending ? <Loader2 size={18} className="animate-spin" /> : mode === "pair" ? <Play size={18} /> : <Upload size={18} />}
-            {sending ? `Uploading ${Math.round(progress * 100)}%` : mode === "pair" ? "Run analysis" : "Queue dataset"}
+            {sending ? (progress >= 1 ? "Analysing on the server… up to a few minutes" : `Uploading ${Math.round(progress * 100)}%`) : mode === "pair" ? "Run analysis" : "Queue dataset"}
           </Button>
         </div>
         {sending && (

@@ -41,7 +41,7 @@ services:
       # Bigger images are shrunk to this before the model runs, to fit in 512 MB
       # of memory. Keep it high: shrinking costs accuracy (see README).
       - key: MINEWATCH_ANALYSIS_MEGAPIXELS
-        value: "16"
+        value: "8"
 
   - type: web
     name: minewatch-web

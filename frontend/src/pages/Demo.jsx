@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Brain, CheckCircle, Layers, Loader2, Play, Satellite, Target } from "lucide-react";
-import { upload } from "../api";
+import { imageByteBudget, upload } from "../api";
+import { shrinkImage } from "../components/shrinkImage";
 import { Card, ErrorNote, PageHeader } from "../components/ui";
 
 const VIEWS = [
@@ -67,9 +68,12 @@ export default function Demo({ user }) {
     setLive({ busy: true, error: "" });
     try {
       const form = new FormData();
+      const maxBytes = await imageByteBudget();
       for (const side of ["before", "after"]) {
         const blob = await (await fetch(sample.live_images[side])).blob();
-        form.append(`${side}_image`, new File([blob], `${sample.location}_${side}.jpg`, { type: "image/jpeg" }));
+        const original = new File([blob], `${sample.location}_${side}.jpg`, { type: "image/jpeg" });
+        const { file } = await shrinkImage(original, { maxBytes });
+        form.append(`${side}_image`, file, original.name);
       }
       const job = await upload("/analysis-jobs", form);
       navigate(`/analysis?job=${job.id}`);
@@ -143,7 +147,7 @@ export default function Demo({ user }) {
               <button type="button" onClick={runLive} disabled={live.busy}
                 className="btn-primary flex items-center gap-2 disabled:opacity-50">
                 {live.busy ? <Loader2 size={18} className="animate-spin" /> : <Play size={18} />}
-                {live.busy ? "Sending images..." : "Run it live"}
+                {live.busy ? "Running the analysis..." : "Run it live"}
               </button>
             ) : (
               <Link to="/" className="btn-primary">{user ? "Needs an analyst account" : "Sign up to run it live"}</Link>

@@ -61,6 +61,23 @@ export async function wakeServer() {
   }
 }
 
+// What this server offers. On Vercel analyses run inside the upload request, ZIP
+// datasets are not available and one request may carry at most 4.5 MB.
+let featuresPromise = null;
+export function serverFeatures() {
+  featuresPromise ??= fetch(`${API}/health`)
+    .then(response => response.json())
+    .then(body => ({ background_jobs: true, zip_datasets: true, max_request_mb: null, ...body.features }))
+    .catch(() => { featuresPromise = null; return { background_jobs: true, zip_datasets: true, max_request_mb: null }; });
+  return featuresPromise;
+}
+
+// The most one of the two images may weigh, leaving room for the rest of the form.
+export async function imageByteBudget() {
+  const { max_request_mb: mb } = await serverFeatures();
+  return mb ? Math.floor((mb * 1024 * 1024 - 64 * 1024) / 2) : undefined;
+}
+
 // Uploads with real progress, which fetch cannot report.
 export function upload(url, form, onProgress) {
   if (!url?.startsWith("/")) return Promise.reject(new Error("Invalid address"));

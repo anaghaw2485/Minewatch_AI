@@ -21,6 +21,10 @@ DB_PATH = Path(
     or DATA_DIR / ("turso-replica.db" if TURSO_DATABASE_URL else "minewatch.db")
 )
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
+# MINEWATCH_TURSO_REMOTE=1: query Turso directly, with no local copy. For hosts
+# such as Vercel where each instance starts empty, so copying the whole
+# database first would slow every cold start.
+TURSO_REMOTE = bool(TURSO_DATABASE_URL) and os.getenv("MINEWATCH_TURSO_REMOTE") == "1"
 # "libsql" uses Turso's library even without a URL: the tests use it to check
 # that the app works with it.
 ENGINE = "libsql" if TURSO_DATABASE_URL else os.getenv("MINEWATCH_DB_ENGINE", "sqlite")
@@ -84,7 +88,9 @@ def _turso():
     if _turso_connection is None:
         import libsql
 
-        if TURSO_DATABASE_URL:
+        if TURSO_REMOTE:
+            _turso_connection = libsql.connect(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+        elif TURSO_DATABASE_URL:
             _turso_connection = libsql.connect(
                 str(DB_PATH), sync_url=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
             )
@@ -133,7 +139,7 @@ class _TursoSession:
         try:
             if kind is None:
                 self._conn.commit()
-                if TURSO_DATABASE_URL:
+                if TURSO_DATABASE_URL and not TURSO_REMOTE:
                     self._conn.sync()  # so the next read sees this write
             else:
                 self._conn.rollback()

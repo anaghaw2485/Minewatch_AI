@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }],
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{frontend/**,data/**,tests/**,docs/**,outputs/**,cache/**,uploads/**,backend/**,.venv/**,run venv/**,checkpoints/best_model.pth,*.db,*.db-*,turso-replica*,*.png,app.py}"
+    }
+  }
+}

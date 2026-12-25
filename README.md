@@ -100,7 +100,8 @@ and are ignored after that. Always serve a deployed site over HTTPS.
    chosen. It uploads with a progress bar.
 2. The server streams the upload to a temporary file and checks from the
    content, not the file name, that it is a JPG, PNG, TIFF or WebP image. It
-   then answers at once with a job id.
+   then answers at once with a job id. (On Vercel it runs the analysis first
+   and answers with the result; see below.)
 3. One background worker runs jobs in order, so the server keeps answering
    other requests during inference. The page polls the job and shows each
    stage: images received, preparing, running the model, saving results.
@@ -129,6 +130,47 @@ pytest
 frontend's. Everything the app saves (the database, result images, reports and
 the satellite download cache) goes into `MINEWATCH_DATA_DIR`, which defaults to
 the project folder. With Turso settings, the data lives in Turso instead.
+
+## Deploying for free (Vercel and Turso)
+
+Both the website and the API run on [Vercel](https://vercel.com)'s free Hobby
+plan, as two projects from the same repository. The data is kept in a free
+[Turso](https://turso.tech) database (create it as in step 1 of the Render
+section below).
+
+What changes on Vercel, set by its environment variables:
+
+- Each analysis runs inside its own upload request, because Vercel stops
+  background work once a response is sent. The page shows "Analysing on the
+  server" until the result arrives. One request may take at most 5 minutes;
+  images are analysed at up to 8 megapixels, which takes about 1 to 2 minutes.
+- One request may carry at most 4.5 MB, so the browser compresses the two
+  images to fit. ZIP datasets are not offered.
+- The API queries Turso directly (`MINEWATCH_TURSO_REMOTE=1`). Check this on
+  your computer first with `python check_turso.py --remote`.
+
+**The API project.** In Vercel choose **Add New > Project**, import the
+repository, keep the root directory as the repository root and set the
+framework preset to **Other**. [`vercel.json`](vercel.json) sends every request
+to [`api/index.py`](api/index.py). Add these environment variables:
+
+| Name | Value |
+|---|---|
+| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | from Turso |
+| `MINEWATCH_TURSO_REMOTE` | `1` |
+| `MINEWATCH_RUN_JOBS_INLINE` | `1` |
+| `MINEWATCH_MAX_REQUEST_MB` | `4.5` |
+| `MINEWATCH_ANALYSIS_MEGAPIXELS` | `8` |
+| `MINEWATCH_DATA_DIR` | `/tmp/minewatch` |
+| `MINEWATCH_ORT_THREADS` | `1` |
+| `MINEWATCH_ALLOWED_ORIGINS` | the website's address, for example `https://minewatch-web.vercel.app` |
+| `MINEWATCH_ADMIN_USERNAME`, `MINEWATCH_ADMIN_PASSWORD` | only used if no account exists yet |
+| `CDSE_CLIENT_ID`, `CDSE_CLIENT_SECRET` | Copernicus, for Environmental Monitoring |
+
+**The website project.** Import the same repository again, set the root
+directory to `frontend` (Vercel detects Vite) and add `VITE_API_URL` with the
+API project's address. [`frontend/vercel.json`](frontend/vercel.json) makes
+links such as `/demo` open the app.
 
 ## Deploying for free (Render and Turso)
 
