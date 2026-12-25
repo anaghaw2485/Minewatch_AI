@@ -190,6 +190,11 @@ def initialize_database():
                 ADD COLUMN longitude REAL
             """)
 
+        # Added later; older rows simply have them empty.
+        for name in ("state", "district", "mining_type"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE mining_sites ADD COLUMN {name} TEXT")
+
         # ----------------------------------
         # ANALYSIS HISTORY
         # ----------------------------------
@@ -301,6 +306,40 @@ def initialize_database():
         # INITIAL MINING SITES
         # ----------------------------------
 
+        # Who ran each analysis. Older rows have none and only admins see them.
+        analysis_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(analyses)").fetchall()
+        }
+        if "user_id" not in analysis_columns:
+            conn.execute("ALTER TABLE analyses ADD COLUMN user_id INTEGER")
+
+        # Analyses wait here and run one at a time in the background.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS analysis_jobs (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                site_id INTEGER,
+                status TEXT NOT NULL,
+                stage TEXT,
+                error TEXT,
+                analysis_id INTEGER,
+                before_filename TEXT,
+                after_filename TEXT,
+                result_json TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        for statement in (
+            "CREATE INDEX IF NOT EXISTS analyses_site ON analyses(site_id)",
+            "CREATE INDEX IF NOT EXISTS analyses_user ON analyses(user_id)",
+            "CREATE INDEX IF NOT EXISTS alerts_analysis ON environmental_alerts(analysis_id)",
+            "CREATE INDEX IF NOT EXISTS jobs_user ON analysis_jobs(user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS jobs_status ON analysis_jobs(status)",
+        ):
+            conn.execute(statement)
+
         # The sample mines are added once, to new and older databases alike. The
         # mark afterwards keeps sites deleted later from coming back.
         conn.execute("""
@@ -321,6 +360,10 @@ def initialize_database():
                 "INSERT INTO app_settings (name, value) VALUES ('sample_sites_added', '1')"
             )
 
+        from sample_sites import fill_details
+
+        fill_details(conn)
+
     print("MineWatch AI database initialized!")
 
 
@@ -329,15 +372,18 @@ def initialize_database():
 # ==========================================
 
 def get_sites():
-
+    """Every site, with how many image analyses it has and when the last was."""
     with get_connection() as conn:
-
         rows = conn.execute("""
-            SELECT *
-            FROM mining_sites
-            ORDER BY id DESC
+            SELECT
+                s.*,
+                COUNT(a.id) AS analysis_count,
+                MAX(a.created_at) AS last_analysis_at
+            FROM mining_sites s
+            LEFT JOIN analyses a ON a.site_id = s.id
+            GROUP BY s.id
+            ORDER BY s.id DESC
         """).fetchall()
-
     return [dict(row) for row in rows]
 
 
@@ -354,47 +400,38 @@ def get_site_by_id(site_id):
     return dict(row) if row else None
 
 
+def _clean(value):
+    return (value or "").strip()
+
+
 def add_site(
     site_code,
     site_name,
     location,
     description="",
     latitude=None,
-    longitude=None
+    longitude=None,
+    state="",
+    district="",
+    mining_type=""
 ):
-
     site_code = site_code.strip()
     site_name = site_name.strip()
-    location = location.strip()
-
     if not site_code or not site_name:
-        raise ValueError(
-            "Site code and site name are required."
-        )
-
+        raise ValueError("Site code and site name are required.")
     validate_coordinates(latitude, longitude)
 
     with get_connection() as conn:
-
         cursor = conn.execute("""
             INSERT INTO mining_sites (
-                site_code,
-                site_name,
-                location,
-                description,
-                latitude,
-                longitude
+                site_code, site_name, location, description, latitude, longitude,
+                state, district, mining_type
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            site_code,
-            site_name,
-            location,
-            description.strip(),
-            latitude,
-            longitude
+            site_code, site_name, _clean(location), _clean(description), latitude, longitude,
+            _clean(state), _clean(district), _clean(mining_type),
         ))
-
         return cursor.lastrowid
 
 
@@ -404,34 +441,25 @@ def update_site(
     location,
     description="",
     latitude=None,
-    longitude=None
+    longitude=None,
+    state="",
+    district="",
+    mining_type=""
 ):
-
     if not site_name.strip():
         raise ValueError("Site name cannot be empty.")
-
     validate_coordinates(latitude, longitude)
 
     with get_connection() as conn:
-
         cursor = conn.execute("""
             UPDATE mining_sites
-            SET
-                site_name = ?,
-                location = ?,
-                description = ?,
-                latitude = ?,
-                longitude = ?
+            SET site_name = ?, location = ?, description = ?, latitude = ?, longitude = ?,
+                state = ?, district = ?, mining_type = ?
             WHERE id = ?
         """, (
-            site_name.strip(),
-            location.strip(),
-            description.strip(),
-            latitude,
-            longitude,
-            site_id
+            site_name.strip(), _clean(location), _clean(description), latitude, longitude,
+            _clean(state), _clean(district), _clean(mining_type), site_id,
         ))
-
         return cursor.rowcount > 0
 
 
@@ -514,9 +542,10 @@ def save_analysis(data):
                 changed_pixels,
                 changed_area_percentage,
                 image_width,
-                image_height
+                image_height,
+                user_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["result_id"],
             data.get("site_id"),
@@ -530,7 +559,8 @@ def save_analysis(data):
             data["changed_pixels"],
             data["changed_area_percentage"],
             data["image_width"],
-            data["image_height"]
+            data["image_height"],
+            data.get("user_id")
         ))
 
         analysis_id = cursor.lastrowid
@@ -571,47 +601,58 @@ def save_analysis(data):
 # ANALYSIS HISTORY
 # ==========================================
 
-def get_analyses():
+def get_analyses(user_id=None, site_id=None):
+    """All analyses, or only one user's, or one site's. user_id None means all."""
+    conditions, values = [], []
+    if user_id is not None:
+        conditions.append("a.user_id = ?")
+        values.append(user_id)
+    if site_id is not None:
+        conditions.append("a.site_id = ?")
+        values.append(site_id)
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
     with get_connection() as conn:
-
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT
                 a.*,
                 s.site_name,
                 s.site_code,
-                s.location
-
+                s.location,
+                u.username
             FROM analyses a
-
-            LEFT JOIN mining_sites s
-            ON a.site_id = s.id
-
+            LEFT JOIN mining_sites s ON a.site_id = s.id
+            LEFT JOIN users u ON a.user_id = u.id
+            {where}
             ORDER BY a.created_at DESC, a.id DESC
-        """).fetchall()
-
+        """, values).fetchall()
     return [dict(row) for row in rows]
 
 
 def get_analysis_by_id(analysis_id):
-
     with get_connection() as conn:
-
         row = conn.execute("""
             SELECT
                 a.*,
                 s.site_name,
                 s.site_code,
-                s.location
-
+                s.location,
+                u.username
             FROM analyses a
-
-            LEFT JOIN mining_sites s
-            ON a.site_id = s.id
-
+            LEFT JOIN mining_sites s ON a.site_id = s.id
+            LEFT JOIN users u ON a.user_id = u.id
             WHERE a.id = ?
         """, (analysis_id,)).fetchone()
+    return dict(row) if row else None
 
+
+def get_analysis_by_file(name):
+    """The analysis a stored result image belongs to."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, user_id FROM analyses WHERE mask_path = ? OR overlay_path = ?",
+            (name, name),
+        ).fetchone()
     return dict(row) if row else None
 
 
@@ -748,28 +789,21 @@ def get_environmental_analysis_by_id(analysis_id):
 # ENVIRONMENTAL ALERT MANAGEMENT
 # ==========================================
 
-def get_alerts():
-
+def get_alerts(user_id=None):
+    """All alerts, or only those from one user's analyses."""
     with get_connection() as conn:
-
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT
                 e.*,
                 s.site_name,
                 s.site_code,
                 a.changed_area_percentage
-
             FROM environmental_alerts e
-
-            LEFT JOIN mining_sites s
-            ON e.site_id = s.id
-
-            LEFT JOIN analyses a
-            ON e.analysis_id = a.id
-
+            LEFT JOIN mining_sites s ON e.site_id = s.id
+            LEFT JOIN analyses a ON e.analysis_id = a.id
+            {"WHERE a.user_id = ?" if user_id is not None else ""}
             ORDER BY e.created_at DESC, e.id DESC
-        """).fetchall()
-
+        """, [] if user_id is None else [user_id]).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -797,46 +831,35 @@ def update_alert_status(alert_id, status):
 # DASHBOARD STATISTICS
 # ==========================================
 
-def get_dashboard_stats():
-
+def get_dashboard_stats(user_id=None):
+    """Counts for the overview page; with user_id, only that user's analyses."""
+    mine = "WHERE user_id = ?" if user_id is not None else ""
+    values = [] if user_id is None else [user_id]
     with get_connection() as conn:
-
-        total_sites = conn.execute("""
-            SELECT COUNT(*)
-            FROM mining_sites
-        """).fetchone()[0]
-
-        total_analyses = conn.execute("""
-            SELECT COUNT(*)
-            FROM analyses
-        """).fetchone()[0]
-
-        average_change = conn.execute("""
-            SELECT AVG(changed_area_percentage)
-            FROM analyses
-        """).fetchone()[0]
-
-        open_alerts = conn.execute("""
-            SELECT COUNT(*)
-            FROM environmental_alerts
-            WHERE status = 'Open'
-        """).fetchone()[0]
-
-        high_alerts = conn.execute("""
-            SELECT COUNT(*)
-            FROM environmental_alerts
-            WHERE severity = 'High'
-            AND status = 'Open'
-        """).fetchone()[0]
-
+        total_sites = conn.execute("SELECT COUNT(*) FROM mining_sites").fetchone()[0]
+        total_analyses, average_change = conn.execute(
+            f"SELECT COUNT(*), AVG(changed_area_percentage) FROM analyses {mine}", values
+        ).fetchone()
+        alerts = conn.execute(f"""
+            SELECT
+                COALESCE(SUM(e.status = 'Open'), 0),
+                COALESCE(SUM(e.status = 'Open' AND e.severity = 'High'), 0)
+            FROM environmental_alerts e
+            LEFT JOIN analyses a ON e.analysis_id = a.id
+            {"WHERE a.user_id = ?" if user_id is not None else ""}
+        """, values).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM analysis_jobs WHERE status IN ('queued', 'running')"
+            + (" AND user_id = ?" if user_id is not None else ""),
+            values,
+        ).fetchone()[0]
     return {
         "total_sites": total_sites,
         "total_analyses": total_analyses,
-        "average_change_percentage": round(
-            average_change or 0, 2
-        ),
-        "open_alerts": open_alerts,
-        "high_alerts": high_alerts
+        "average_change_percentage": round(average_change or 0, 2),
+        "open_alerts": alerts[0],
+        "high_alerts": alerts[1],
+        "pending_analyses": pending,
     }
 
 

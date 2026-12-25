@@ -1,0 +1,101 @@
+{
+  "model": "Trained Siamese U-Net (ONNX/Patch-Based)",
+  "threshold": 0.83,
+  "test_results": {
+    "locations": 16,
+    "precision": 0.3192,
+    "recall": 0.5803,
+    "dice": 0.4119,
+    "iou": 0.2594,
+    "mean_dice_per_location": 0.5225
+  },
+  "samples": [
+    {
+      "live_images": null,
+      "id": "america1",
+      "location": "America1",
+      "title": "Open-pit mine in forested hills",
+      "summary": "Mine pits and spoil areas grew between the two dates.",
+      "original_size": [
+        4352,
+        3328
+      ],
+      "analysed_size": [
+        4352,
+        3328
+      ],
+      "changed_percent": 10.89,
+      "true_changed_percent": 11.22,
+      "scores": {
+        "precision": 0.834,
+        "recall": 0.8095,
+        "dice": 0.8216
+      },
+      "images": {
+        "before": "/demo/america1/before.jpg",
+        "after": "/demo/america1/after.jpg",
+        "overlay": "/demo/america1/overlay.jpg",
+        "comparison": "/demo/america1/comparison.png"
+      }
+    },
+    {
+      "live_images": {
+        "before": "/demo/hungary04/original_before.jpg",
+        "after": "/demo/hungary04/original_after.jpg"
+      },
+      "id": "hungary04",
+      "location": "Hungary_04",
+      "title": "Surface mine next to farmland",
+      "summary": "Excavation spread into the fields around the pit.",
+      "original_size": [
+        2816,
+        1536
+      ],
+      "analysed_size": [
+        2816,
+        1536
+      ],
+      "changed_percent": 20.34,
+      "true_changed_percent": 14.27,
+      "scores": {
+        "precision": 0.5686,
+        "recall": 0.8107,
+        "dice": 0.6684
+      },
+      "images": {
+        "before": "/demo/hungary04/before.jpg",
+        "after": "/demo/hungary04/after.jpg",
+        "overlay": "/demo/hungary04/overlay.jpg",
+        "comparison": "/demo/hungary04/comparison.png"
+      }
+    },
+    {
+      "live_images": null,
+      "id": "russia01",
+      "location": "Russia_01",
+      "title": "Large open-pit mine",
+      "summary": "Several areas changed at once, some of them small.",
+      "original_size": [
+        3584,
+        3072
+      ],
+      "analysed_size": [
+        3584,
+        3072
+      ],
+      "changed_percent": 54.76,
+      "true_changed_percent": 36.63,
+      "scores": {
+        "precision": 0.4938,
+        "recall": 0.7382,
+        "dice": 0.5917
+      },
+      "images": {
+        "before": "/demo/russia01/before.jpg",
+        "after": "/demo/russia01/after.jpg",
+        "overlay": "/demo/russia01/overlay.jpg",
+        "comparison": "/demo/russia01/comparison.png"
+      }
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from datetime import datetime
 
@@ -30,6 +31,15 @@ REPORT_DIR.mkdir(parents=True, exist_ok=True)
 # ==========================================
 # PDF REPORT GENERATOR
 # ==========================================
+
+def _tested_accuracy():
+    """The model's measured results on the test locations, if they were saved."""
+    path = Path(__file__).resolve().parent.parent / "checkpoints" / "test_results.json"
+    try:
+        return json.loads(path.read_text())["all_test_pixels"]
+    except (OSError, ValueError, KeyError):
+        return None
+
 
 def generate_analysis_report(analysis):
 
@@ -229,6 +239,8 @@ def generate_analysis_report(analysis):
     )
 
     image_paths = [
+        ("Before image (as analysed)", analysis.get("before_path")),
+        ("After image (as analysed)", analysis.get("after_path")),
         ("Predicted Binary Change Mask", analysis.get("mask_path")),
         ("Change Detection Red Overlay", analysis.get("overlay_path"))
     ]
@@ -257,7 +269,37 @@ def generate_analysis_report(analysis):
     # ======================================
 
     story.append(
-        Paragraph("5. Interpretation and Limitations", heading_style)
+        Paragraph("5. Method", heading_style)
+    )
+    story.append(
+        Paragraph(
+            "The before and after images are cut into overlapping tiles. A Siamese "
+            "U-Net, a neural network that reads both images with shared weights, "
+            "gives each pixel a probability of having changed. Pixels above the "
+            f"decision threshold ({float(analysis.get('threshold') or 0):.2f}) are "
+            "marked as changed. The image was analysed at "
+            f"{analysis.get('image_width')} x {analysis.get('image_height')} pixels.",
+            normal_style
+        )
+    )
+    story.append(Spacer(1, 12))
+
+    tested = _tested_accuracy()
+    if tested:
+        story.append(
+            Paragraph(
+                "Measured accuracy: on the 16 MineNetCD test locations the model never "
+                f"saw in training, {tested['precision']:.0%} of the pixels it marked "
+                f"were truly changed (precision) and it found {tested['recall']:.0%} "
+                f"of the real changes (recall); Dice score {tested['dice']:.2f}. "
+                "Results vary a lot between places.",
+                normal_style
+            )
+        )
+        story.append(Spacer(1, 12))
+
+    story.append(
+        Paragraph("6. Interpretation and Limitations", heading_style)
     )
 
     story.append(

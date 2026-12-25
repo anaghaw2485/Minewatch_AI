@@ -3,21 +3,23 @@
 Satellite monitoring for mining sites. Register a site on a map, compare two
 time periods, and review changes in land, vegetation and water.
 
-![Change detection result](docs/screenshots/analysis.png)
+![Demo page with real model results](docs/screenshots/demo.png)
 
 | Overview | Sites on the map | On a phone |
 | --- | --- | --- |
 | ![Overview](docs/screenshots/overview.png) | ![Map](docs/screenshots/map.png) | ![Phone](docs/screenshots/phone.png) |
 
-The result above is from a MineNetCD test location that the model never saw in
-training. Red marks the pixels the model thinks changed.
+The demo shows MineNetCD test locations the model never saw in training. Red
+marks the pixels the model thinks changed; the scores compare it with the
+dataset's hand-drawn reference.
 
 ## What it does
 
 | Page | What you get |
 | --- | --- |
-| Mining Sites, Interactive Map | Register sites by clicking on a map and see their status |
-| Satellite Analysis | Upload a before and an after image; a Siamese U-Net marks changed pixels |
+| Try Demo | Real model results on three test mines, with no account needed and no wait. A signed-in user can run one live |
+| Mining Sites, Interactive Map | Register sites by clicking on a map, with mining type, state and district; search, filter and see each site's analyses |
+| Satellite Analysis | Upload a before and an after image, or a ZIP of many pairs; a Siamese U-Net marks changed pixels. Analyses run in the background with live stages |
 | Environmental Monitoring | Fetches real Sentinel-2 images for a site and compares vegetation (NDVI) and water (NDWI) |
 | Environmental Alerts | Opens an alert when 15% or more of an uploaded image is marked as changed |
 | Analytics, Reports | Trends across analyses and downloadable PDF reports |
@@ -65,23 +67,54 @@ client there and put its ID and secret in `.env`. Everything else works without 
 
 ## Accounts
 
-Everything needs a login, and there is no public sign-up. An admin can change data. A
-viewer can look and download reports, but not change anything.
+Anyone can sign up on the login page. A sign-up always creates an **analyst**,
+who can run analyses and sees only their own results. Nobody can sign up as an
+admin. An **admin** sees and manages everything: sites, alerts and every
+analysis. A **viewer** can look at everything and download reports, but cannot
+change anything. Log in with the username or the email address.
 
 ```powershell
 python manage_users.py add NAME            # admin
+python manage_users.py add NAME --analyst  # runs analyses, sees only its own
 python manage_users.py add NAME --viewer   # can only look
 python manage_users.py password NAME       # new password, logs the account out everywhere
 python manage_users.py remove NAME
 python manage_users.py list
 ```
 
-A login lasts 7 days. After 10 wrong passwords in a row, that name has to wait 15 minutes.
-Back up the database at any time with `python backup_db.py`, even while the app runs.
+- **Passwords** are hashed with Argon2id at the OWASP-recommended settings.
+  Accounts from older versions, hashed with scrypt, still work, and are
+  upgraded the next time they log in.
+- **Sessions** last 7 days. Only a hash of each login token is stored.
+- **Rate limits:** after 10 wrong passwords, that name waits 15 minutes from
+  that address. One address can create at most 5 accounts an hour.
+- **Backups:** run `python backup_db.py` at any time, even while the app runs.
 
 On a host where you cannot run commands, set `MINEWATCH_ADMIN_USERNAME` and
 `MINEWATCH_ADMIN_PASSWORD`. They create the first admin when there are no accounts yet,
 and are ignored after that. Always serve a deployed site over HTTPS.
+
+## How an analysis runs
+
+1. The browser shrinks images above 16 megapixels, so any photo can be
+   chosen. It uploads with a progress bar.
+2. The server streams the upload to a temporary file and checks from the
+   content, not the file name, that it is a JPG, PNG, TIFF or WebP image. It
+   then answers at once with a job id.
+3. One background worker runs jobs in order, so the server keeps answering
+   other requests during inference. The page polls the job and shows each
+   stage: images received, preparing, running the model, saving results.
+4. The result is saved: change mask, overlay, and smaller copies of the inputs
+   for the page and the PDF report. The uploaded files are deleted.
+
+**ZIP datasets:** put each area in its own folder as `before` and `after`
+images (or `im1` and `im2`, as in MineNetCD), or name files `name_before` and
+`name_after`. Each pair becomes its own job, up to 20 pairs per ZIP. Every file
+that is not used is listed with the reason.
+
+**Demo:** `python ml/make_demo.py` runs the model on three MineNetCD test
+locations and writes the results to `frontend/public/demo/`. The demo page
+shows those files, so it opens instantly even while the server is asleep.
 
 ## Tests
 
@@ -177,10 +210,22 @@ as changed are false alarms. Treat its output as a prompt for human review, not
 as a measurement. NDVI and NDWI differences are also indicators: seasons, clouds
 and farming affect them, and they do not prove environmental damage.
 
-On one CPU thread a 2048 x 2048 image takes about 40 seconds on a laptop, so the
-Render setup shrinks bigger uploads to 4 megapixels before analysis
-(`MINEWATCH_ANALYSIS_MEGAPIXELS`). The page also shrinks very large images
-in the browser before uploading them.
+**Image size matters.** The model learned mines at the dataset's original ground
+scale, so shrinking an image costs a lot of accuracy. Measured on three test
+locations (Dice score):
+
+| Analysed at | America1 | Hungary_04 | Russia_01 |
+| --- | --- | --- | --- |
+| Full size | 0.82 | 0.67 | 0.59 |
+| 8 megapixels | 0.69 | 0.67 | 0.07 |
+| 4 megapixels | 0.62 | 0.61 | 0.11 |
+
+So images are analysed at full size up to 16 megapixels. Only larger ones are
+shrunk, in the browser before upload and on the server
+(`MINEWATCH_ANALYSIS_MEGAPIXELS`), to fit the free server's 512 MB of memory.
+The result page then says so. A 14.5-megapixel image takes about 35 seconds on
+4 laptop CPU threads; Render's free plan is several times slower, so analyses
+run in the background and the page shows each stage.
 
 ## Retraining
 

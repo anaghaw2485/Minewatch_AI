@@ -1,13 +1,35 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
+import { Mountain } from "lucide-react";
 import { getToken, request, setLoggedOutHandler } from "./api";
 import Shell from "./components/Shell";
+import { Loading } from "./components/ui";
 import Login from "./Login";
+
+const Demo = lazy(() => import("./pages/Demo"));
+
+// The demo needs no account and no server: its results are files on the site.
+function PublicDemo() {
+  return (
+    <div className="min-h-screen">
+      <header className="app-topbar sticky top-0 z-30 flex items-center gap-3 px-4 sm:px-8 h-16">
+        <Mountain className="text-emerald-400" size={22} />
+        <p className="font-bold flex-1">MineWatch <span className="text-emerald-400">AI</span> <span className="text-slate-400 font-normal">· Demo</span></p>
+        <Link to="/" className="btn-primary text-sm px-4 py-2">Log in or sign up</Link>
+      </header>
+      <main className="page-content">
+        <Suspense fallback={<Loading />}><Demo /></Suspense>
+      </main>
+    </div>
+  );
+}
 
 // Shows the login page until the server confirms who is logged in.
 export default function App() {
   const [user, setUser] = useState(null);
   const [checking, setChecking] = useState(() => Boolean(getToken()));
   const [offline, setOffline] = useState(false);
+  const { pathname } = useLocation();
 
   useEffect(() => {
     setLoggedOutHandler(() => setUser(null));
@@ -35,6 +57,8 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [checking]);
+
+  if (!user && pathname.startsWith("/demo")) return <PublicDemo />;
 
   if (checking) {
     return (

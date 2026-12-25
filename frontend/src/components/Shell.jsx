@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import {
   Activity, AlertTriangle, BarChart3, Bell, FileText, Globe, History as HistoryIcon,
-  LayoutDashboard, LogOut, Menu, Mountain, Satellite, X,
+  LayoutDashboard, LogOut, Menu, Mountain, PlayCircle, Satellite, X,
 } from "lucide-react";
 import { logout, request } from "../api";
 import { isOpen } from "./helpers";
@@ -11,6 +11,7 @@ import { Loading } from "./ui";
 // Each page is downloaded the first time it is opened.
 const pages = {
   Overview: lazy(() => import("../pages/Overview")),
+  Demo: lazy(() => import("../pages/Demo")),
   SatelliteAnalysis: lazy(() => import("../pages/SatelliteAnalysis")),
   MiningSites: lazy(() => import("../pages/MiningSites")),
   MiningMap: lazy(() => import("../pages/MiningMap")),
@@ -23,7 +24,8 @@ const pages = {
 
 const NAVIGATION = [
   { path: "/", name: "Overview", icon: LayoutDashboard, page: "Overview" },
-  { path: "/analysis", name: "Satellite Analysis", icon: Satellite, page: "SatelliteAnalysis", adminOnly: true },
+  { path: "/demo", name: "Try Demo", icon: PlayCircle, page: "Demo" },
+  { path: "/analysis", name: "Satellite Analysis", icon: Satellite, page: "SatelliteAnalysis", runsAnalyses: true },
   { path: "/sites", name: "Mining Sites", icon: Mountain, page: "MiningSites" },
   { path: "/map", name: "Map", icon: Globe, page: "MiningMap" },
   { path: "/history", name: "Analysis History", icon: HistoryIcon, page: "History" },
@@ -97,10 +99,11 @@ function Notifications({ alerts }) {
 
 export default function Shell({ user }) {
   const canEdit = user.role === "admin";
+  const canAnalyse = canEdit || user.role === "analyst";
   const [data, refresh] = useDashboardData();
   const [menuOpen, setMenuOpen] = useState(false);
   const { pathname } = useLocation();
-  const items = NAVIGATION.filter(item => canEdit || !item.adminOnly);
+  const items = NAVIGATION.filter(item => canAnalyse || !item.runsAnalyses);
   const current = items.find(item => item.path === pathname) || items[0];
   const openCount = data.alerts.filter(isOpen).length;
 
@@ -141,8 +144,10 @@ export default function Shell({ user }) {
 
         <div className="p-4 border-t border-slate-800/70 flex items-center gap-3">
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium truncate">{user.username}</p>
-            <p className="text-xs text-slate-500">{canEdit ? "Administrator" : "View only"}</p>
+            <p className="text-sm font-medium truncate">{user.name || user.username}</p>
+            <p className="text-xs text-slate-500 truncate">
+              {canEdit ? "Administrator" : canAnalyse ? "Analyst · sees own analyses" : "View only"}
+            </p>
           </div>
           <button type="button" onClick={logout} aria-label="Log out" title="Log out" className="glass-panel p-2.5">
             <LogOut size={18} className="text-slate-300" />
@@ -174,7 +179,7 @@ export default function Shell({ user }) {
             <Routes>
               {items.map(({ path, page }) => {
                 const Page = pages[page];
-                return <Route key={path} path={path} element={<Page data={data} refresh={refresh} canEdit={canEdit} />} />;
+                return <Route key={path} path={path} element={<Page data={data} refresh={refresh} canEdit={canEdit} canAnalyse={canAnalyse} user={user} />} />;
               })}
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
