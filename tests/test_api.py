@@ -3,6 +3,7 @@ Copernicus account or internet connection is needed."""
 import io
 import os
 import sqlite3
+import threading
 import zipfile
 
 # Never use the real accounts in .env: no Copernicus calls, no Turso database.
@@ -469,6 +470,30 @@ def test_damaged_image_fails_the_job_with_a_reason(client):
     jobs.wait_until_idle()
     failed = client.get(f"/analysis-jobs/{job['id']}").json()
     assert failed["status"] == "failed" and "damaged" in failed["error"]
+
+
+@pytest.mark.parametrize("broken", ["get_job", "_update"])
+def test_worker_survives_a_database_error(client, monkeypatch, broken):
+    real = getattr(jobs, broken)
+    failures = iter([True, True])  # the database is down for two calls, then back
+
+    def flaky(*args, **kwargs):
+        if threading.current_thread() is jobs._worker and next(failures, False):
+            raise RuntimeError("database offline")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, "FAILURE_RETRY_SECONDS", (0, 0, 0))
+    monkeypatch.setattr(jobs, broken, flaky)
+    first = queue(client, png(), png()).json()
+    jobs.wait_until_idle()
+    monkeypatch.setattr(jobs, broken, real)
+    failed = client.get(f"/analysis-jobs/{first['id']}").json()
+    assert failed["status"] == "failed" and failed["error"]
+    assert not any(path.exists() for path in jobs.upload_paths(first["id"]))
+
+    second = queue(client, png(), png()).json()
+    jobs.wait_until_idle()
+    assert client.get(f"/analysis-jobs/{second['id']}").json()["status"] == "done"
 
 
 def test_files_that_are_not_images_are_refused_before_queueing(client):
