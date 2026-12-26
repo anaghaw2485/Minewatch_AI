@@ -1,8 +1,8 @@
 """Build the public demo: real model results on a few MineNetCD test locations.
 
 The model never saw these locations in training (see ml/split.json). Each pair is
-analysed exactly as the hosted server does it (shrunk to the same size, same
-model and threshold), then compared with the dataset's hand-made reference
+analysed with the app's own model and threshold, shrunk only above 16 megapixels
+as the browser does. (The hosted servers shrink to 8, which costs accuracy.) It is then compared with the dataset's hand-made reference
 mask. Nothing is made up: rerun this script and you get the same files.
 
     python ml/make_demo.py
@@ -26,7 +26,7 @@ from inference import load_model_if_available, predict_change  # noqa: E402
 Image.MAX_IMAGE_PIXELS = None
 DATA = ROOT / "data" / "MCD"
 OUT = ROOT / "frontend" / "public" / "demo"
-ANALYSIS_MEGAPIXELS = 16  # as MINEWATCH_ANALYSIS_MEGAPIXELS on the hosted server
+ANALYSIS_MEGAPIXELS = 16  # as the browser, see shrinkImage.js
 WEB_SIDE = 1400          # longest side of the images the page shows
 # Small enough to ship at full size, so a visitor can run it live on the server.
 LIVE_SAMPLE = "Hungary_04"

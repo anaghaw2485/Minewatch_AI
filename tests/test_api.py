@@ -100,8 +100,82 @@ def upload(client, before, after):
     })
 
 
-def test_model_is_loaded(client):
-    assert client.get("/health").json()["model_loaded"] is True
+def stored_files():
+    with database.get_connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM stored_files").fetchone()[0]
+
+
+def test_model_is_loaded(client, monkeypatch):
+    health = client.get("/health").json()
+    assert health["model_loaded"] is True and health["status"] == "healthy"
+    monkeypatch.setattr(jobs, "worker_running", lambda: False)
+    assert client.get("/health").json()["status"] == "degraded"
+
+
+def test_deleting_an_analysis_deletes_its_images_and_job(client):
+    kept = upload(client, png(), png()).json()
+    job = queue(client, png(), png()).json()
+    jobs.wait_until_idle()
+    analysis_id = client.get(f"/analysis-jobs/{job['id']}").json()["analysis_id"]
+    assert stored_files() == 8
+    assert client.delete(f"/analyses/{analysis_id}").status_code == 200
+    assert stored_files() == 4
+    assert client.get(kept["results"]["mask_url"]).status_code == 200
+    assert client.get(f"/analysis-jobs/{job['id']}").status_code == 404
+
+
+def test_replica_syncs_after_writes_not_after_every_read(monkeypatch):
+    class FakeTurso:
+        syncs = 0
+
+        def sync(self):
+            self.syncs += 1
+
+        def execute(self, sql, parameters=()):
+            return sqlite3.connect(":memory:").execute("SELECT 1")
+
+        def commit(self):
+            pass
+
+    fake = FakeTurso()
+    monkeypatch.setattr(database, "ENGINE", "libsql")
+    monkeypatch.setattr(database, "TURSO_DATABASE_URL", "libsql://example")
+    monkeypatch.setattr(database, "TURSO_REMOTE", False)
+    monkeypatch.setattr(database, "_turso_connection", fake)
+    monkeypatch.setattr(database, "_last_sync", database.time.monotonic())
+
+    def run(sql):
+        with database.get_connection() as conn:
+            conn.execute(sql)
+
+    run("  SELECT 1")
+    assert fake.syncs == 0
+    run("UPDATE x SET y = 1")
+    assert fake.syncs == 1
+    # An old copy is refreshed before it is read.
+    monkeypatch.setattr(database, "_last_sync", database.time.monotonic() - 60)
+    run("SELECT 1")
+    assert fake.syncs == 2
+
+
+def test_unexpected_errors_do_not_reveal_details(client, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("secret internal path")
+
+    monkeypatch.setattr(backend, "run_change_detection", broken)
+    monkeypatch.setattr(backend, "generate_analysis_report", broken)
+    response = upload(client, png(), png())
+    assert response.status_code == 500 and "secret" not in response.text
+    job = queue(client, png(), png()).json()
+    jobs.wait_until_idle()
+    failed = client.get(f"/analysis-jobs/{job['id']}").json()
+    assert failed["status"] == "failed" and "secret" not in failed["error"]
+
+
+def test_tiff_uploads_are_read(client):
+    buffer = io.BytesIO()
+    Image.new("RGB", (300, 300), (120, 110, 90)).save(buffer, "TIFF")
+    assert upload(client, buffer.getvalue(), buffer.getvalue()).status_code == 200
 
 
 def test_site_create_edit_delete(client):
@@ -131,6 +205,11 @@ def test_environmental_result_is_saved_and_readable(client):
     assert history.json()[0]["mean_ndvi_change"] == analysis["mean_ndvi_change"]
     detail = client.get(f"/environmental/analyses/{analysis['analysis_id']}")
     assert detail.json()["before_start"] == "2020-01-01"
+    assert history.json()[0]["analysis_id"] == analysis["analysis_id"]
+    # Deleting the site removes its analyses and their maps.
+    assert client.get(analysis["ndvi_map"]).status_code == 200
+    client.delete(f"/sites/{site_id}")
+    assert stored_files() == 0
     assert client.get("/environmental/analyses/missing").status_code == 404
 
 
@@ -225,6 +304,44 @@ def test_password_guessing_is_stopped(visitor):
     for _ in range(auth.MAX_FAILURES):
         assert log_in(visitor, password="wrong").status_code == 401
     assert log_in(visitor).status_code == 429
+
+
+def wrong_login(visitor, headers):
+    return visitor.post("/auth/login", headers=headers,
+                        json={"username": "admin", "password": "wrong"}).status_code
+
+
+def test_limit_uses_the_hosts_address_header(visitor, monkeypatch):
+    monkeypatch.setattr(backend, "CLIENT_IP_HEADER", "True-Client-IP")
+    # The visitor changes X-Forwarded-For; the host's own header stays the same.
+    codes = [wrong_login(visitor, {"X-Forwarded-For": f"10.0.0.{n}", "True-Client-IP": "9.9.9.9"})
+             for n in range(auth.MAX_FAILURES + 1)]
+    assert codes == [401] * auth.MAX_FAILURES + [429]
+    # Someone at another address is not locked out.
+    assert wrong_login(visitor, {"True-Client-IP": "8.8.8.8"}) == 401
+
+
+def test_faked_addresses_cannot_guess_forever(visitor, monkeypatch):
+    monkeypatch.setattr(backend, "CLIENT_IP_HEADER", "True-Client-IP")
+    monkeypatch.setattr(auth, "MAX_ACCOUNT_FAILURES", 4)
+    codes = [wrong_login(visitor, {"True-Client-IP": f"10.0.0.{n}"}) for n in range(3)]
+    assert log_in(visitor).status_code == 200  # does not reset the count for the guesser
+    codes += [wrong_login(visitor, {"True-Client-IP": f"10.0.1.{n}"}) for n in range(2)]
+    assert codes == [401] * 4 + [429]
+
+
+def test_missing_address_header_is_not_replaced_by_a_forged_one(visitor, monkeypatch):
+    monkeypatch.setattr(backend, "CLIENT_IP_HEADER", "CF-Connecting-IP")
+    codes = [wrong_login(visitor, {"X-Forwarded-For": f"10.0.0.{n}"}) for n in range(auth.MAX_FAILURES + 1)]
+    assert codes[-1] == 429
+
+
+def test_username_and_email_share_one_limit(visitor, monkeypatch):
+    monkeypatch.setattr(auth, "MAX_FAILURES", 4)
+    sign_up(visitor)
+    codes = [visitor.post("/auth/login", json={"username": name, "password": "wrong"}).status_code
+             for name in ("priya", "priya@example.com", "PRIYA", "Priya@example.com", "priya")]
+    assert codes == [401] * 4 + [429]
 
 
 def test_secrets_are_stored_hashed(client, db_path):
@@ -438,6 +555,80 @@ def test_analyst_sees_only_own_analyses_and_cannot_manage(client, visitor):
     # The admin sees both
     assert len(client.get("/analyses").json()) == 2
     assert analyst.delete(f"/analyses/{own['analysis_id']}").status_code == 200
+
+
+def test_private_results_stay_private_and_satellite_results_are_shared(client, visitor):
+    site_id = client.get("/sites").json()[0]["id"]
+    private = client.post("/analyze", data={"site_id": site_id}, files={
+        "before_image": ("b.png", png(), "image/png"), "after_image": ("a.png", png(), "image/png"),
+    }).json()
+    job = queue(client, png(), png()).json()
+    jobs.wait_until_idle()
+    with database.get_connection() as conn:
+        conn.execute("INSERT INTO environmental_alerts (analysis_id, site_id, severity, message) "
+                     "VALUES (?, ?, 'High', 'private')", (private["analysis_id"], site_id))
+    satellite = client.post("/environmental/analyze", json={"site_id": site_id, **PERIODS}).json()["analysis"]
+
+    analyst = as_user(sign_up(visitor).json()["token"])
+    auth.add_user("guest", PASSWORD, auth.VIEWER)
+    viewer = as_user(auth.login("guest", PASSWORD, "test")[0])
+    for user in (analyst, viewer):
+        for url in private["results"].values():
+            name = url.rsplit("/", 1)[-1]
+            assert user.get(url).status_code == 404
+            # The public map address must not serve private images.
+            assert user.get(f"/environmental-assets/{name}").status_code == 404
+        assert user.get(f"/analyses/{private['analysis_id']}").status_code == 404
+        assert user.get(f"/reports/analysis/{private['analysis_id']}").status_code == 404
+        assert user.get(f"/analysis-jobs/{job['id']}").status_code == 404
+        for url in ("/analyses", "/analysis-jobs", "/alerts", f"/analyses?site_id={site_id}"):
+            assert user.get(url).json() == [], url
+        stats = user.get("/dashboard/stats").json()
+        assert stats["total_analyses"] == stats["open_alerts"] == 0
+        assert all(s["analysis_count"] == 0 and s["last_analysis_at"] is None for s in user.get("/sites").json())
+        # Sentinel-2 results are public data, open to every account, without who ran them.
+        shared = user.get("/environmental/analyses").json()
+        assert len(shared) == 1 and not {"user_id", "username"} & set(shared[0])
+        assert user.get(satellite["ndvi_map"]).status_code == 200
+        assert user.post("/environmental/analyze", json={"site_id": site_id, **PERIODS}).status_code == 403
+        assert user.patch("/alerts/1/status", json={"status": "Resolved"}).status_code == 403
+    assert next(s for s in client.get("/sites").json() if s["id"] == site_id)["analysis_count"] == 1
+
+
+# ---------------- Cleaning up unused images ----------------
+
+def test_cleanup_deletes_only_confirmed_orphans(client, tmp_path, monkeypatch, capsys):
+    import cleanup_images
+    monkeypatch.setattr(cleanup_images, "DATA_DIR", tmp_path)
+    upload(client, png(), png())
+    site_id = client.get("/sites").json()[0]["id"]
+    client.post("/environmental/analyze", json={"site_id": site_id, **PERIODS})
+    orphans = {"aaaaaaaaaaaa_mask.png", "aaaaaaaaaaaa_before.jpg", "bbbbbbbbbbbb_ndvi_change.png"}
+    for name in orphans | {"logo.png"}:
+        database.save_file(name, b"old", "image/png")
+    with database.get_connection() as conn:  # everything is old, also what is in use
+        conn.execute("UPDATE stored_files SET created_at = datetime('now', '-3 days')")
+    database.save_file("cccccccccccc_mask.png", b"new", "image/png")  # maybe a running analysis
+    total = stored_files()
+
+    cleanup_images.main([])
+    listed = capsys.readouterr().out
+    assert all(name in listed for name in orphans) and "Dry run" in listed
+    assert "cccccccccccc" not in listed and "logo.png" not in listed
+    for answer in ("", "y", "DELETE 2"):
+        monkeypatch.setattr("builtins.input", lambda _, answer=answer: answer)
+        with pytest.raises(SystemExit):
+            cleanup_images.main(["--apply"])
+    assert stored_files() == total and not (tmp_path / "backups").exists()
+
+    monkeypatch.setattr("builtins.input", lambda _: "DELETE 3")
+    cleanup_images.main(["--apply"])
+    assert stored_files() == total - 3
+    assert not any(database.get_file(name) for name in orphans)
+    folder = next((tmp_path / "backups" / "image-cleanup").iterdir())
+    assert {p.name for p in folder.iterdir()} == orphans | {"deletions.jsonl"}
+    log = (folder / "deletions.jsonl").read_text().splitlines()
+    assert len(log) == 4 and '"finished"' in log[-1]
 
 
 # ---------------- Background analysis jobs ----------------

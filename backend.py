@@ -15,7 +15,10 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+from dotenv import load_dotenv
 from PIL import Image
+
+load_dotenv()  # before the modules below read their settings
 
 from fastapi import Depends, FastAPI, UploadFile, File, HTTPException, Form, Request
 from fastapi.concurrency import run_in_threadpool
@@ -69,6 +72,15 @@ ALLOWED_ORIGINS = [
     ).split(",")
     if origin.strip()
 ]
+# The header in which the host puts the visitor's real address, for the login and
+# sign-up limits. It must be one the host always overwrites: otherwise a visitor
+# can invent an address. Empty: use the address of the connection.
+# Render and Vercel are recognised by the variables they set, so that forgetting
+# this setting there does not open a way round the login limit.
+CLIENT_IP_HEADER = os.getenv("MINEWATCH_CLIENT_IP_HEADER") or (
+    "CF-Connecting-IP" if os.getenv("RENDER")
+    else "x-vercel-forwarded-for" if os.getenv("VERCEL") else ""
+)
 MAX_UPLOAD_MB = int(os.getenv("MINEWATCH_MAX_UPLOAD_MB", "25"))
 # The host's limit on one whole request, if it has one; the page then compresses
 # the two images to fit.
@@ -96,6 +108,7 @@ def shrunk_size(size):
 # side, so they survive on hosts that wipe their disk at every restart.
 STORED_IMAGE_SIDE = int(os.getenv("MINEWATCH_STORED_IMAGE_SIDE", "2048"))
 FILE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+PUBLIC_MAP_NAME = re.compile(r"([0-9a-f]{12}_)?nd[vw]i_change\.png")
 
 
 def store_image(name, image, kind):
@@ -165,7 +178,7 @@ def initialize_environmental_storage():
 
 def save_environmental_record(site_id, dates, result):
     """Save an analysis while remaining compatible with older DB schemas."""
-    analysis_id = uuid4().hex[:12]
+    analysis_id = result["analysis_id"]
     values = {
         "analysis_id": analysis_id,
         "site_id": site_id,
@@ -202,7 +215,18 @@ def save_environmental_record(site_id, dates, result):
             f"VALUES ({placeholders})"
         )
         cursor = conn.execute(sql, [insert_values[name] for name in names])
-        return cursor.lastrowid, analysis_id
+        return cursor.lastrowid
+
+
+def environmental_item(row):
+    item = dict(row)
+    analysis_id = item.get("analysis_id")
+    # Rows saved before result_json existed have no stored details.
+    item.update(json.loads(item.pop("result_json") or "{}"))
+    if analysis_id:
+        # Older results carry a second id that cannot be looked up.
+        item["analysis_id"] = analysis_id
+    return item
 
 
 def get_environmental_records(site_id=None):
@@ -223,14 +247,7 @@ def get_environmental_records(site_id=None):
                 ORDER BY e.id DESC
             """, (site_id,)).fetchall()
 
-    records = []
-    for row in rows:
-        item = dict(row)
-        # Rows saved before result_json existed have no stored details.
-        result = json.loads(item.pop("result_json") or "{}")
-        item.update(result)
-        records.append(item)
-    return records
+    return [environmental_item(row) for row in rows]
 
 
 def get_environmental_record(record_id):
@@ -241,12 +258,7 @@ def get_environmental_record(record_id):
             LEFT JOIN mining_sites s ON s.id = e.site_id
             WHERE e.id = ? OR e.analysis_id = ?
         """, (record_id, str(record_id))).fetchone()
-    if not row:
-        return None
-    item = dict(row)
-    result = json.loads(item.pop("result_json") or "{}")
-    item.update(result)
-    return item
+    return environmental_item(row) if row else None
 
 
 # ============================================================
@@ -335,9 +347,10 @@ def allowed(role, method, path):
 
 
 def user_scope(request):
-    """None when the user may see everyone's analyses, else the user's own id."""
+    """None for an admin, who may see everyone's analyses, else the user's own id.
+    Uploaded images, analyses, jobs, alerts and reports are private to their owner."""
     user = request.state.user
-    return user["id"] if user["role"] == auth.ANALYST else None
+    return None if user["role"] == auth.ADMIN else user["id"]
 
 
 def can_see(request, owner_id):
@@ -427,9 +440,11 @@ def home():
 
 @app.get("/health")
 def health():
+    worker_running = jobs.worker_running()
     return {
-        "status": "healthy",
+        "status": "healthy" if worker_running or jobs.INLINE else "degraded",
         "model_loaded": model is not None,
+        "worker_running": worker_running,
         "device": DEVICE_INFO,
         # What the page should offer on this server.
         "features": {
@@ -444,9 +459,20 @@ def health():
 # ============================================================
 # LOGIN
 # ============================================================
+def client_address(request):
+    if CLIENT_IP_HEADER:
+        # If there is a list, its last entry is the one the nearest proxy added.
+        value = request.headers.get(CLIENT_IP_HEADER, "").split(",")[-1].strip()
+        if not value:
+            # Never fall back to an address the visitor could have made up.
+            print(f"WARNING: no {CLIENT_IP_HEADER} header; login limits treat all visitors as one.")
+        return value or "unknown"
+    return request.client.host if request.client else ""
+
+
 @app.post("/auth/login")
 def log_in(data: LoginRequest, request: Request):
-    address = request.client.host if request.client else ""
+    address = client_address(request)
     try:
         result = auth.login(data.username, data.password, address)
     except auth.TooManyAttempts:
@@ -461,7 +487,7 @@ def log_in(data: LoginRequest, request: Request):
 
 @app.post("/auth/signup", status_code=201)
 def sign_up(data: SignupRequest, request: Request):
-    address = request.client.host if request.client else ""
+    address = client_address(request)
     try:
         token, user = auth.sign_up(data.name, data.email, data.username, data.password, address)
     except auth.TooManyAttempts:
@@ -487,7 +513,7 @@ def log_out(request: Request):
 @app.get("/outputs/{name}")
 def analysis_image(name: str, request: Request):
     if user_scope(request) is not None:
-        # An analyst may open only images from its own analyses.
+        # Only images from the user's own analyses.
         result_id = name.split("_")[0]
         owner = get_analysis_by_file(f"{result_id}_mask.png")
         if owner is None or not can_see(request, owner["user_id"]):
@@ -497,6 +523,10 @@ def analysis_image(name: str, request: Request):
 
 @app.get("/environmental-assets/{name}")
 def environmental_image(name: str):
+    # Open to every account, so only maps made from public Sentinel-2 data: the
+    # stored files also hold private images.
+    if not PUBLIC_MAP_NAME.fullmatch(name):
+        raise HTTPException(status_code=404, detail="File not found.")
     return stored_file_response(name, ENVIRONMENTAL_DIR)
 
 
@@ -509,8 +539,8 @@ def dashboard_stats(request: Request):
 # MINING SITE MANAGEMENT (coordinates included)
 # ============================================================
 @app.get("/sites")
-def mining_sites():
-    return get_sites()
+def mining_sites(request: Request):
+    return get_sites(user_scope(request))
 
 
 @app.get("/sites/{site_id}")
@@ -659,9 +689,7 @@ def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
                 "and other evidence before concluding that environmental damage occurred."
             )
 
-        db_row_id, saved_analysis_id = save_environmental_record(data.site_id, data, result)
-        result["record_id"] = db_row_id
-        result["analysis_id"] = saved_analysis_id
+        result["record_id"] = save_environmental_record(data.site_id, data, result)
 
         return {
             "status": "success",
@@ -680,6 +708,8 @@ def run_environmental_analysis(data: EnvironmentalAnalysisRequest):
         after_path.unlink(missing_ok=True)
 
 
+# Every logged-in user may read these: they come only from the public Sentinel-2
+# archive (see fetch_satellite_image_with_scl) and do not say who ran them.
 @app.get("/environmental/analyses")
 def environmental_analysis_history(site_id: int | None = None):
     return get_environmental_records(site_id)
@@ -962,7 +992,7 @@ async def analyze_images(
     """Run an analysis and wait for it. The page uses /analysis-jobs instead."""
     if model is None:
         raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
-    check_site(site_id)
+    await run_in_threadpool(check_site, site_id)
     with TemporaryDirectory() as folder:
         before_path, after_path = Path(folder) / "before", Path(folder) / "after"
         await save_upload(before_image, before_path, MAX_UPLOAD_MB * 1024 * 1024)
@@ -984,7 +1014,7 @@ async def analyze_images(
             raise
         except Exception as error:
             print("Analysis error:", repr(error))
-            raise HTTPException(status_code=500, detail=f"Change detection failed: {error}")
+            raise HTTPException(status_code=500, detail="Change detection failed because of a server problem.")
 
 
 def run_job(job, before_path, after_path, on_stage):
@@ -1004,7 +1034,8 @@ async def queue_analysis(
     """Save the two images and queue the analysis; answers at once."""
     if model is None:
         raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
-    check_site(site_id)
+    # Database calls go to a thread: they can wait for the network.
+    await run_in_threadpool(check_site, site_id)
     job_id = jobs.new_job_id()
     before_path, after_path = jobs.upload_paths(job_id)
     try:
@@ -1016,11 +1047,15 @@ async def queue_analysis(
         before_path.unlink(missing_ok=True)
         after_path.unlink(missing_ok=True)
         raise
-    jobs.create_job(job_id, request.state.user["id"], site_id,
-                    before_image.filename, after_image.filename)
-    if jobs.INLINE:
-        await run_in_threadpool(jobs.run_now, job_id)
-    return jobs.get_job(job_id)
+
+    def create():
+        jobs.create_job(job_id, request.state.user["id"], site_id,
+                        before_image.filename, after_image.filename)
+        if jobs.INLINE:
+            jobs.run_now(job_id)
+        return jobs.get_job(job_id)
+
+    return await run_in_threadpool(create)
 
 
 BEFORE_WORDS = {"before", "im1", "t1", "old", "a"}
@@ -1054,63 +1089,68 @@ async def queue_zip_dataset(
         )
     if model is None:
         raise HTTPException(status_code=503, detail="Trained Siamese U-Net model is unavailable.")
-    check_site(site_id)
-    created, rejected = [], []
+    await run_in_threadpool(check_site, site_id)
     with TemporaryDirectory() as folder:
         archive_path = Path(folder) / "dataset.zip"
         await save_upload(dataset, archive_path, MAX_ZIP_MB * 1024 * 1024)
-        try:
-            archive = zipfile.ZipFile(archive_path)
-        except zipfile.BadZipFile:
-            raise HTTPException(status_code=400, detail="This file is not a valid ZIP archive.")
+        # Unpacking can take a while, so it runs in a thread.
+        return await run_in_threadpool(queue_archive, archive_path, site_id, request.state.user["id"])
 
-        with archive:
-            pairs = {}
-            for member in archive.infolist():
-                if member.is_dir() or "__MACOSX" in member.filename:
-                    continue
-                name = member.filename
-                if PurePosixPath(name).suffix.lower() not in IMAGE_EXTENSIONS:
-                    rejected.append({"file": name, "reason": "Not an image (JPG, PNG, TIFF, WebP)."})
-                    continue
-                if member.file_size > MAX_UPLOAD_MB * 1024 * 1024:
-                    rejected.append({"file": name, "reason": f"Larger than {MAX_UPLOAD_MB} MB."})
-                    continue
-                key = pair_key(name)
-                if key is None:
-                    rejected.append({
-                        "file": name,
-                        "reason": "Name does not end in before/after (or im1/im2), so it has no pair.",
-                    })
-                    continue
-                pairs.setdefault(key[0], {})[key[1]] = member
 
-            for key, sides in sorted(pairs.items()):
-                if len(sides) < 2:
-                    missing = "after" if "before" in sides else "before"
-                    rejected.append({"file": next(iter(sides.values())).filename,
-                                     "reason": f"No matching {missing} image."})
-                    continue
-                if len(created) >= MAX_ZIP_PAIRS:
-                    rejected += [{"file": m.filename, "reason": f"Over the limit of {MAX_ZIP_PAIRS} pairs per ZIP."}
-                                 for m in sides.values()]
-                    continue
-                job_id = jobs.new_job_id()
-                paths = dict(zip(("before", "after"), jobs.upload_paths(job_id)))
-                try:
-                    for side, member in sides.items():
-                        with archive.open(member) as source, open(paths[side], "wb") as target:
-                            shutil.copyfileobj(source, target, 1024 * 1024)
-                        check_image_file(paths[side])
-                except Exception as error:
-                    for path in paths.values():
-                        path.unlink(missing_ok=True)
-                    reason = getattr(error, "detail", None) or "Could not be read."
-                    rejected += [{"file": m.filename, "reason": reason} for m in sides.values()]
-                    continue
-                jobs.create_job(job_id, request.state.user["id"], site_id,
-                                sides["before"].filename, sides["after"].filename)
-                created.append(jobs.get_job(job_id))
+def queue_archive(archive_path, site_id, user_id):
+    created, rejected = [], []
+    try:
+        archive = zipfile.ZipFile(archive_path)
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="This file is not a valid ZIP archive.")
+
+    with archive:
+        pairs = {}
+        for member in archive.infolist():
+            if member.is_dir() or "__MACOSX" in member.filename:
+                continue
+            name = member.filename
+            if PurePosixPath(name).suffix.lower() not in IMAGE_EXTENSIONS:
+                rejected.append({"file": name, "reason": "Not an image (JPG, PNG, TIFF, WebP)."})
+                continue
+            if member.file_size > MAX_UPLOAD_MB * 1024 * 1024:
+                rejected.append({"file": name, "reason": f"Larger than {MAX_UPLOAD_MB} MB."})
+                continue
+            key = pair_key(name)
+            if key is None:
+                rejected.append({
+                    "file": name,
+                    "reason": "Name does not end in before/after (or im1/im2), so it has no pair.",
+                })
+                continue
+            pairs.setdefault(key[0], {})[key[1]] = member
+
+        for key, sides in sorted(pairs.items()):
+            if len(sides) < 2:
+                missing = "after" if "before" in sides else "before"
+                rejected.append({"file": next(iter(sides.values())).filename,
+                                 "reason": f"No matching {missing} image."})
+                continue
+            if len(created) >= MAX_ZIP_PAIRS:
+                rejected += [{"file": m.filename, "reason": f"Over the limit of {MAX_ZIP_PAIRS} pairs per ZIP."}
+                             for m in sides.values()]
+                continue
+            job_id = jobs.new_job_id()
+            paths = dict(zip(("before", "after"), jobs.upload_paths(job_id)))
+            try:
+                for side, member in sides.items():
+                    with archive.open(member) as source, open(paths[side], "wb") as target:
+                        shutil.copyfileobj(source, target, 1024 * 1024)
+                    check_image_file(paths[side])
+            except Exception as error:
+                for path in paths.values():
+                    path.unlink(missing_ok=True)
+                reason = getattr(error, "detail", None) or "Could not be read."
+                rejected += [{"file": m.filename, "reason": reason} for m in sides.values()]
+                continue
+            jobs.create_job(job_id, user_id, site_id,
+                            sides["before"].filename, sides["after"].filename)
+            created.append(jobs.get_job(job_id))
 
     if not created and not rejected:
         raise HTTPException(status_code=400, detail="The ZIP file is empty.")
@@ -1162,4 +1202,4 @@ def download_analysis_report(analysis_id: int, request: Request):
         )
     except Exception as error:
         print("PDF generation error:", repr(error))
-        raise HTTPException(status_code=500, detail=f"Could not generate PDF report: {str(error)}")
+        raise HTTPException(status_code=500, detail="The PDF report could not be created because of a server problem.")

@@ -9,7 +9,7 @@ import ApiImage from "../components/ApiImage";
 import { Button, Card, ErrorNote, Field, PageHeader, SecondaryButton, StatCard } from "../components/ui";
 import { formatDate, groupSites, inputClass } from "../components/helpers";
 import SiteOptions, { SiteSummary } from "../components/SiteOptions";
-import { shrinkImage } from "../components/shrinkImage";
+import { isTiff, shrinkImage } from "../components/shrinkImage";
 
 const STAGES = [
   ["received", "Images received"],
@@ -172,14 +172,14 @@ export default function SatelliteAnalysis({ data, refresh }) {
   };
 
   const chooseImage = async (key, file) => {
-    if (!file.type.startsWith("image/")) return setError(`${file.name} is not an image. Use ${FORMATS}.`);
+    if (!file.type.startsWith("image/") && !isTiff(file)) return setError(`${file.name} is not an image. Use ${FORMATS}.`);
     setError("");
     setPreparing(previous => ({ ...previous, [key]: true }));
     try {
       const image = await shrinkImage(file, { maxBytes: await imageByteBudget() });
       setImage(key, { ...image, name: file.name, preview: URL.createObjectURL(image.file) });
-    } catch {
-      setError(`${file.name} could not be opened. It may be damaged; try saving it again as JPG or PNG.`);
+    } catch (err) {
+      setError(err.forUser ? err.message : `${file.name} could not be opened. It may be damaged; try saving it again as JPG or PNG.`);
     } finally {
       setPreparing(previous => ({ ...previous, [key]: false }));
     }
@@ -287,12 +287,14 @@ export default function SatelliteAnalysis({ data, refresh }) {
             return (
               <DropZone key={key} title={key === "before" ? "Before image" : "After image"} accept="image/*" hint={FORMATS}
                 busy={preparing[key]} onFile={file => chooseImage(key, file)}
-                preview={image && <img src={image.preview} alt={`${key} preview`} className="w-full h-full object-contain" />}
+                preview={image && (image.unopened
+                  ? <span className="text-sm text-slate-400 px-4 text-center">TIFF chosen. This browser cannot preview it; the server will read it.</span>
+                  : <img src={image.preview} alt={`${key} preview`} className="w-full h-full object-contain" />)}
                 footer={image && (
                   <div className="flex items-center justify-between gap-3 mt-3 text-xs">
                     <button type="button" onClick={() => setImage(key, null)} className="text-red-400 flex items-center gap-1"><X size={14} /> Remove</button>
                     <span className="text-slate-500 truncate">
-                      {image.name} · {image.width} × {image.height}{image.shrunkFrom && " (shrunk to fit the server)"}
+                      {image.name}{!image.unopened && ` · ${image.width} × ${image.height}`}{image.shrunkFrom && " (shrunk to fit the server)"}
                     </span>
                   </div>
                 )} />

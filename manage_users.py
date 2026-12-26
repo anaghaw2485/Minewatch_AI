@@ -2,7 +2,7 @@
 
     python manage_users.py add NAME            can change data
     python manage_users.py add NAME --analyst  runs analyses, sees only its own
-    python manage_users.py add NAME --viewer   can only look
+    python manage_users.py add NAME --viewer   sees sites and Sentinel-2 results only
     python manage_users.py password NAME       set a new password
     python manage_users.py remove NAME
     python manage_users.py list
@@ -32,7 +32,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="create an account")
     add.add_argument("name")
-    add.add_argument("--viewer", action="store_true", help="can look but not change anything")
+    add.add_argument("--viewer", action="store_true", help="sees sites and Sentinel-2 results, runs nothing")
     add.add_argument("--analyst", action="store_true", help="runs analyses, sees only its own")
     for command, text in (("password", "set a new password"), ("remove", "delete an account")):
         commands.add_parser(command, help=text).add_argument("name")

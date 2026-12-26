@@ -19,7 +19,7 @@ from database import get_connection
 
 ADMIN = "admin"      # may change everything and sees everything
 ANALYST = "analyst"  # runs analyses, sees only its own results (what sign-up gives)
-VIEWER = "viewer"    # may only look
+VIEWER = "viewer"    # looks at sites and Sentinel-2 results; runs nothing
 ROLES = (ADMIN, ANALYST, VIEWER)
 
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,40}$")
@@ -35,6 +35,9 @@ MAX_PASSWORD_LENGTH = 200
 
 # After this many failed logins for one name from one address, wait.
 MAX_FAILURES = 10
+# And for one name from all addresses together, in case addresses are faked or
+# many. Higher, so a stranger cannot easily lock someone else out.
+MAX_ACCOUNT_FAILURES = 50
 FAILURE_WINDOW_SECONDS = 15 * 60
 
 _failures = {}
@@ -220,36 +223,44 @@ def _hash_token(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _count_attempt(key):
-    """Count this attempt before checking it, so parallel guesses are limited too."""
+def _count_attempt(limits):
+    """Count this attempt before checking it, so parallel guesses are limited too.
+    limits: {key: most attempts allowed}."""
     now = time.time()
     with _failures_lock:
         for old in [k for k, (_, start) in _failures.items()
                     if now - start > FAILURE_WINDOW_SECONDS]:
             del _failures[old]
-        count, start = _failures.get(key, (0, now))
-        if count >= MAX_FAILURES:
+        if any(_failures.get(key, (0, now))[0] >= most for key, most in limits.items()):
             raise TooManyAttempts
-        _failures[key] = (count + 1, start)
+        for key in limits:
+            count, start = _failures.get(key, (0, now))
+            _failures[key] = (count + 1, start)
 
 
 def login(username, password, address):
     """Return (token, user), or None when the name or password is wrong."""
-    key = (address, username.strip().lower())
-    _count_attempt(key)
-
     with get_connection() as conn:
         # Either the username or the email address works.
         row = conn.execute(
             "SELECT * FROM users WHERE username = ? OR (email IS NOT NULL AND email = ?)",
             (username.strip(), username.strip().lower()),
         ).fetchone()
+    # One count per account, whether its username or its email is typed.
+    name = (row["username"] if row else username.strip()).lower()
+    key, account_key = (address, name), ("any address", name)
+    _count_attempt({key: MAX_FAILURES, account_key: MAX_ACCOUNT_FAILURES})
     matches = _password_matches(password, row["password_hash"] if row else _DUMMY_HASH)
     if not row or not matches:
         return None
 
     with _failures_lock:
         _failures.pop(key, None)
+        # Only take back this attempt: the owner logging in must not give
+        # someone who is guessing a fresh start.
+        if account_key in _failures:
+            count, start = _failures[account_key]
+            _failures[account_key] = (count - 1, start)
     if _needs_new_hash(row["password_hash"]):
         # Upgrade an older hash now that the password is known to be right.
         with get_connection() as conn:

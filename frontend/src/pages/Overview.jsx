@@ -45,7 +45,7 @@ export default function Overview({ data, refresh, canAnalyse, user }) {
           <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-6">
             <StatCard title="Mining sites" value={stats.total_sites ?? 0}
               subtitle="Registered for monitoring" icon={Mountain} />
-            <StatCard title={user?.role === "analyst" ? "Your analyses" : "Image analyses"} value={stats.total_analyses ?? 0}
+            <StatCard title={user?.role !== "admin" ? "Your analyses" : "Image analyses"} value={stats.total_analyses ?? 0}
               subtitle={stats.total_analyses ? `Average ${stats.average_change_percentage}% of pixels changed` : "Completed"} icon={Satellite} />
             <StatCard title="In progress" value={stats.pending_analyses ?? 0}
               subtitle="Waiting or running" icon={Loader2} color="cyan" />

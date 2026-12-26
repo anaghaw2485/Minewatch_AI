@@ -8,7 +8,7 @@ export default function History({ data, canAnalyse, user }) {
   const [params, setParams] = useSearchParams();
   const site = params.get("site") || "";
   const shown = site ? analyses.filter(item => String(item.site_id) === site) : analyses;
-  const ownOnly = user?.role === "analyst";
+  const ownOnly = user?.role !== "admin";
 
   return (
     <>

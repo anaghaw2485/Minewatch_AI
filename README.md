@@ -70,13 +70,21 @@ client there and put its ID and secret in `.env`. Everything else works without 
 Anyone can sign up on the login page. A sign-up always creates an **analyst**,
 who can run analyses and sees only their own results. Nobody can sign up as an
 admin. An **admin** sees and manages everything: sites, alerts and every
-analysis. A **viewer** can look at everything and download reports, but cannot
-change anything. Log in with the username or the email address.
+analysis. A **viewer** sees the sites and Sentinel-2 results but runs nothing.
+Log in with the username or the email address.
+
+| Data | Who can see it |
+|---|---|
+| Uploaded images, analyses, jobs, alerts, PDF reports | the owner, and admins |
+| How many analyses a site has | admins: all; others: only their own |
+| Sentinel-2 results (made from public satellite data) and the site list | every logged-in user |
+
+Admins manage all sites; there are no administrators for a single site.
 
 ```powershell
 python manage_users.py add NAME            # admin
 python manage_users.py add NAME --analyst  # runs analyses, sees only its own
-python manage_users.py add NAME --viewer   # can only look
+python manage_users.py add NAME --viewer   # sees sites and Sentinel-2 results
 python manage_users.py password NAME       # new password, logs the account out everywhere
 python manage_users.py remove NAME
 python manage_users.py list
@@ -87,7 +95,15 @@ python manage_users.py list
   upgraded the next time they log in.
 - **Sessions** last 7 days. Only a hash of each login token is stored.
 - **Rate limits:** after 10 wrong passwords, that name waits 15 minutes from
-  that address. One address can create at most 5 accounts an hour.
+  that address. After 50 from all addresses together, the name waits too. One
+  address can create at most 5 accounts an hour.
+- **Login limits behind a proxy:** `MINEWATCH_CLIENT_IP_HEADER` names the header
+  in which the host puts the visitor's real address. After deploying, run
+  `python check_login_limit.py https://YOUR-API-ADDRESS`. It tries to get round
+  the limit with made-up addresses, for a name that does not exist.
+- **Unused images:** `python cleanup_images.py` lists stored images that no
+  analysis uses, and changes nothing. With `--apply` it asks for confirmation,
+  saves copies and a log in `backups/image-cleanup/`, then deletes them.
 - **Backups:** run `python backup_db.py` at any time, even while the app runs.
 
 On a host where you cannot run commands, set `MINEWATCH_ADMIN_USERNAME` and
@@ -163,6 +179,7 @@ to [`api/index.py`](api/index.py). Add these environment variables:
 | `MINEWATCH_ANALYSIS_MEGAPIXELS` | `8` |
 | `MINEWATCH_DATA_DIR` | `/tmp/minewatch` |
 | `MINEWATCH_ORT_THREADS` | `1` |
+| `MINEWATCH_CLIENT_IP_HEADER` | `x-vercel-forwarded-for`; then run `check_login_limit.py` |
 | `MINEWATCH_ALLOWED_ORIGINS` | the website's address, for example `https://minewatch-web.vercel.app` |
 | `MINEWATCH_ADMIN_USERNAME`, `MINEWATCH_ADMIN_PASSWORD` | only used if no account exists yet |
 | `CDSE_CLIENT_ID`, `CDSE_CLIENT_SECRET` | Copernicus, for Environmental Monitoring |

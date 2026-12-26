@@ -1,6 +1,8 @@
 import os
+import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 
@@ -81,6 +83,16 @@ class _Cursor:
 
 _turso_lock = threading.RLock()
 _turso_connection = None
+_last_sync = 0.0
+# Reads use the local copy as it is for this long. It bounds how late a change
+# made elsewhere, for example with manage_users.py, is seen.
+SYNC_SECONDS = 5
+
+
+def _sync(conn):
+    global _last_sync
+    conn.sync()
+    _last_sync = time.monotonic()
 
 
 def _turso():
@@ -94,7 +106,7 @@ def _turso():
             _turso_connection = libsql.connect(
                 str(DB_PATH), sync_url=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
             )
-            _turso_connection.sync()  # bring the local copy up to date
+            _sync(_turso_connection)  # bring the local copy up to date
         else:
             _turso_connection = libsql.connect(str(DB_PATH))
         _turso_connection.execute("PRAGMA foreign_keys = ON")
@@ -117,12 +129,18 @@ class _TursoSession:
         _turso_lock.acquire()
         try:
             self._conn = _turso()
+            self._wrote = False
+            self._replica = bool(TURSO_DATABASE_URL) and not TURSO_REMOTE
+            if self._replica and time.monotonic() - _last_sync > SYNC_SECONDS:
+                _sync(self._conn)
         except BaseException:
             _turso_lock.release()
             raise
         return self
 
     def execute(self, sql, parameters=()):
+        if not sql.lstrip().upper().startswith(("SELECT", "PRAGMA")):
+            self._wrote = True
         try:
             return _Cursor(self._conn.execute(sql, parameters))
         except ValueError as error:
@@ -139,8 +157,8 @@ class _TursoSession:
         try:
             if kind is None:
                 self._conn.commit()
-                if TURSO_DATABASE_URL and not TURSO_REMOTE:
-                    self._conn.sync()  # so the next read sees this write
+                if self._replica and self._wrote:
+                    _sync(self._conn)  # so the next read sees this write
             else:
                 self._conn.rollback()
         finally:
@@ -340,6 +358,10 @@ def initialize_database():
         for statement in (
             "CREATE INDEX IF NOT EXISTS analyses_site ON analyses(site_id)",
             "CREATE INDEX IF NOT EXISTS analyses_user ON analyses(user_id)",
+            # Looked up each time an analyst opens a result image.
+            "CREATE INDEX IF NOT EXISTS analyses_mask ON analyses(mask_path)",
+            "CREATE INDEX IF NOT EXISTS analyses_overlay ON analyses(overlay_path)",
+            "CREATE INDEX IF NOT EXISTS environmental_site ON environmental_analyses(site_id)",
             "CREATE INDEX IF NOT EXISTS alerts_analysis ON environmental_alerts(analysis_id)",
             "CREATE INDEX IF NOT EXISTS jobs_user ON analysis_jobs(user_id, created_at)",
             "CREATE INDEX IF NOT EXISTS jobs_status ON analysis_jobs(status)",
@@ -377,8 +399,9 @@ def initialize_database():
 # MINING SITE MANAGEMENT
 # ==========================================
 
-def get_sites():
-    """Every site, with how many image analyses it has and when the last was."""
+def get_sites(user_id=None):
+    """Every site, with how many image analyses it has and when the last was;
+    with user_id, counting only that user's analyses."""
     with get_connection() as conn:
         rows = conn.execute("""
             SELECT
@@ -386,10 +409,10 @@ def get_sites():
                 COUNT(a.id) AS analysis_count,
                 MAX(a.created_at) AS last_analysis_at
             FROM mining_sites s
-            LEFT JOIN analyses a ON a.site_id = s.id
+            LEFT JOIN analyses a ON a.site_id = s.id AND (? IS NULL OR a.user_id = ?)
             GROUP BY s.id
             ORDER BY s.id DESC
-        """).fetchall()
+        """, (user_id, user_id)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -508,9 +531,24 @@ def update_site_coordinates(site_id, latitude, longitude):
         return cursor.rowcount > 0
 
 
+def _delete_files(conn, names):
+    for name in names:
+        conn.execute("DELETE FROM stored_files WHERE name = ?", (name,))
+
+
 def delete_site(site_id):
 
     with get_connection() as conn:
+
+        columns = {row["name"] for row in
+                   conn.execute("PRAGMA table_info(environmental_analyses)").fetchall()}
+        if "result_json" in columns:  # added by backend.py at startup
+            for row in conn.execute(
+                "SELECT result_json FROM environmental_analyses WHERE site_id = ?", (site_id,)
+            ).fetchall():
+                result = json.loads(row["result_json"] or "{}")
+                maps = [result.get("ndvi_map"), result.get("ndwi_map")]
+                _delete_files(conn, [url.rsplit("/", 1)[-1] for url in maps if url])
 
         # Done here rather than left to foreign keys, which a hosted
         # database may not enforce. Matches the ON DELETE rules above.
@@ -663,8 +701,17 @@ def get_analysis_by_file(name):
 
 
 def delete_analysis(analysis_id):
+    """Delete an analysis with its alerts, images and finished job."""
 
     with get_connection() as conn:
+
+        row = conn.execute(
+            "SELECT result_id FROM analyses WHERE id = ?", (analysis_id,)
+        ).fetchone()
+        if row:
+            _delete_files(conn, [f"{row['result_id']}_{name}" for name in (
+                "mask.png", "overlay.jpg", "overlay.png", "before.jpg", "after.jpg")])
+        conn.execute("DELETE FROM analysis_jobs WHERE analysis_id = ?", (analysis_id,))
 
         conn.execute("DELETE FROM environmental_alerts WHERE analysis_id = ?", (analysis_id,))
 

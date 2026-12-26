@@ -69,6 +69,34 @@ def duplicates_are_refused():
     raise AssertionError("a duplicate was accepted")
 
 
+def changes_made_elsewhere_arrive():
+    """Another computer writes directly to Turso; this copy must notice."""
+    import libsql
+    other = libsql.connect(database.TURSO_DATABASE_URL, auth_token=database.TURSO_AUTH_TOKEN)
+    other.execute(f"INSERT INTO {TABLE} (name) VALUES ('from elsewhere')")
+    other.commit()
+    other.close()
+    time.sleep(database.SYNC_SECONDS + 0.5)
+    with database.get_connection() as conn:
+        row = conn.execute(f"SELECT 1 FROM {TABLE} WHERE name = 'from elsewhere'").fetchone()
+        assert row is not None, "a change made elsewhere did not arrive"
+    with database.get_connection() as conn:
+        conn.execute(f"DELETE FROM {TABLE} WHERE name = 'from elsewhere'")
+
+
+def reads_use_the_local_copy():
+    syncs = []
+    real = database._sync
+    database._sync = lambda conn: (syncs.append(1), real(conn))
+    try:
+        for _ in range(20):
+            with database.get_connection() as conn:
+                conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()
+    finally:
+        database._sync = real
+    assert len(syncs) <= 1, f"20 reads contacted Turso {len(syncs)} times"
+
+
 def update_and_delete():
     with database.get_connection() as conn:
         assert conn.execute(f"UPDATE {TABLE} SET name = 'second'").rowcount == 1
@@ -80,5 +108,8 @@ def update_and_delete():
 step("connect to Turso", connect)
 step("write, then read straight back", write_and_read)
 step("refuse duplicates", duplicates_are_refused)
+if not database.TURSO_REMOTE:
+    step("see a change made elsewhere", changes_made_elsewhere_arrive)
+    step("20 reads from the local copy", reads_use_the_local_copy)
 step("update and delete", update_and_delete)
 print("\nTurso works with MineWatch. You can deploy.")

@@ -273,7 +273,8 @@ def generate_analysis_report(analysis):
     )
     story.append(
         Paragraph(
-            "The before and after images are cut into overlapping tiles. A Siamese "
+            "The before and after images are cut into 256 x 256 pixel tiles, side by "
+            "side. A Siamese "
             "U-Net, a neural network that reads both images with shared weights, "
             "gives each pixel a probability of having changed. Pixels above the "
             f"decision threshold ({float(analysis.get('threshold') or 0):.2f}) are "

@@ -38,6 +38,10 @@ _worker_lock = threading.Lock()
 _run_job = None  # set by start_worker: run(job, before_path, after_path, on_stage) -> result
 
 
+def worker_running():
+    return _worker is not None and _worker.is_alive()
+
+
 def upload_paths(job_id):
     return UPLOAD_DIR / f"{job_id}_before", UPLOAD_DIR / f"{job_id}_after"
 
@@ -152,7 +156,8 @@ def _process(job_id):
             analysis_id=result["analysis_id"], result_json=json.dumps(result),
         )
     except Exception as error:  # the job fails; the worker carries on
-        message = getattr(error, "detail", None) or str(error) or "The analysis failed."
+        # Only messages written for users are shown; others may reveal internals.
+        message = getattr(error, "detail", None) or "The analysis failed because of a server problem."
         print(f"Analysis job {job_id} failed:", repr(error))
         _update(job_id, status="failed", error=str(message))
     finally:

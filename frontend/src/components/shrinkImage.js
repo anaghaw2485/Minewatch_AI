@@ -3,6 +3,8 @@
 const MAX_PIXELS = 16_000_000;
 const MAX_BYTES = 20 * 1024 * 1024;
 
+export const isTiff = file => file.type === "image/tiff" || /\.tiff?$/i.test(file.name);
+
 function encode(bitmap, width, height, quality) {
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.floor(width));
@@ -22,9 +24,19 @@ function encode(bitmap, width, height, quality) {
 // request (Vercel: 4.5 MB for both images together). The JPEG quality is lowered
 // first and the pixel count only when that is not enough.
 export async function shrinkImage(file, { maxBytes = MAX_BYTES } = {}) {
-  const bitmap = await createImageBitmap(file);
-  const { width, height } = bitmap;
   const limit = Math.min(maxBytes, MAX_BYTES);
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch (error) {
+    if (!isTiff(file)) throw error;
+    // Most browsers cannot open TIFF, but the server can: send it unchanged.
+    if (file.size <= limit) return { file, unopened: true };
+    const tooBig = new Error(`${file.name} is too large to send as TIFF (limit ${(limit / 1048576).toFixed(1)} MB). Save it as JPG or PNG first.`);
+    tooBig.forUser = true;
+    throw tooBig;
+  }
+  const { width, height } = bitmap;
   try {
     if (width * height <= MAX_PIXELS && file.size <= limit) return { file, width, height };
 
