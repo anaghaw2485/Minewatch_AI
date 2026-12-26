@@ -26,6 +26,9 @@ TIMEOUT_MINUTES = float(os.getenv("MINEWATCH_JOB_TIMEOUT_MINUTES", "6" if INLINE
 # The stages a job reports, in order. The page shows them as steps.
 STAGES = ("received", "preprocessing", "inference", "results", "done")
 
+# Waits between attempts to record a failure when the database does not answer.
+FAILURE_RETRY_SECONDS = (1, 5, 15)
+
 # Held while the model runs, also by the older /analyze route.
 model_lock = threading.Lock()
 
@@ -156,11 +159,31 @@ def _process(job_id):
         _remove_uploads(job_id)
 
 
+def _mark_failed(job_id):
+    """Record a job the worker could not finish, retrying in case the database is
+    only briefly unreachable. If it never answers, the next restart sorts the job out."""
+    for delay in (*FAILURE_RETRY_SECONDS, None):
+        try:
+            _update(job_id, status="failed",
+                    error="The server had a problem while running this analysis. Please run it again.")
+            _remove_uploads(job_id)
+            return
+        except Exception as error:
+            print(f"Could not mark job {job_id} as failed:", repr(error))
+            if delay is not None:
+                time.sleep(delay)
+
+
 def _work():
     while True:
         job_id = _queue.get()
         try:
             _process(job_id)
+        except Exception as error:
+            # _process handles a failed analysis itself; this is the database
+            # failing around it. The worker must survive, or every later job waits.
+            print(f"Analysis worker error on job {job_id}:", repr(error))
+            _mark_failed(job_id)
         finally:
             _queue.task_done()
 

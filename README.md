@@ -232,9 +232,9 @@ your computer uses the hosted data too. Remove them to go back to a local
 
 ## The AI model and its limits
 
-The model is a Siamese U-Net trained on the MineNetCD dataset (102 mining
+The model is a Siamese U-Net trained on the MineNetCD dataset (100 mining
 locations). The locations are split so the model is never tested on a place it
-learned from: 76 for training, 10 for choosing the decision threshold and 16 for
+learned from: 74 for training, 10 for choosing the decision threshold and 16 for
 the final test (the list is in `ml/split.json`). The test runs on whole images,
 tile by tile, as the app does. Results on the 16 test locations, threshold 0.83:
 
@@ -262,10 +262,12 @@ locations (Dice score):
 | 8 megapixels | 0.69 | 0.67 | 0.07 |
 | 4 megapixels | 0.62 | 0.61 | 0.11 |
 
-So images are analysed at full size up to 16 megapixels. Only larger ones are
-shrunk, in the browser before upload and on the server
-(`MINEWATCH_ANALYSIS_MEGAPIXELS`), to fit the free server's 512 MB of memory.
-The result page then says so. A 14.5-megapixel image takes about 35 seconds on
+So avoid shrinking where you can. The browser shrinks images above 16 megapixels
+before upload. The server analyses what it receives at full size by default, but
+the hosted setups (Render and Vercel) shrink it to 8 megapixels
+(`MINEWATCH_ANALYSIS_MEGAPIXELS`) to fit their memory and time limits, so expect
+lower accuracy there for larger images. When the server shrinks an image, the
+result page says so. A 14.5-megapixel image takes about 35 seconds on
 4 laptop CPU threads; Render's free plan is several times slower, so analyses
 run in the background and the page shows each stage.
 
